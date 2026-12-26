@@ -17,6 +17,8 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -28,12 +30,14 @@ namespace {
 
 #if defined(_WIN32)
 using native_socket = SOCKET;
+using address_length = int;
 constexpr std::int64_t kInvalid = -1;
 
 std::int64_t to_handle(SOCKET s) { return s == INVALID_SOCKET ? kInvalid : static_cast<std::int64_t>(s); }
 SOCKET to_socket(std::int64_t h) { return static_cast<SOCKET>(h); }
 #else
 using native_socket = int;
+using address_length = socklen_t;
 constexpr std::int64_t kInvalid = -1;
 std::int64_t to_handle(int s) { return s < 0 ? kInvalid : static_cast<std::int64_t>(s); }
 int to_socket(std::int64_t h) { return static_cast<int>(h); }
@@ -44,7 +48,30 @@ void close_socket(std::int64_t handle) {
 #if defined(_WIN32)
   ::closesocket(to_socket(handle));
 #else
+  // close() alone does not wake a thread that waits on the socket here.
+  (void)::shutdown(to_socket(handle), SHUT_RDWR);
   ::close(to_socket(handle));
+#endif
+}
+
+#if !defined(_WIN32)
+// A peer that is gone is a failed send, not a signal that ends the process.
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+#endif
+
+// True when the last failed accept() says that the listening socket itself can
+// no longer be used, as opposed to one connection that could not be taken.
+bool listener_unusable() {
+#if defined(_WIN32)
+  const int error = ::WSAGetLastError();
+  return error == WSAENOTSOCK || error == WSAEINVAL || error == WSAEINTR || error == WSAEOPNOTSUPP ||
+         error == WSANOTINITIALISED;
+#else
+  return errno == EBADF || errno == ENOTSOCK || errno == EINVAL || errno == EOPNOTSUPP;
 #endif
 }
 
@@ -56,7 +83,8 @@ bool send_all(std::int64_t handle, const u8* data, std::size_t size) {
 #if defined(_WIN32)
     const int n = ::send(to_socket(handle), reinterpret_cast<const char*>(data + sent), chunk, 0);
 #else
-    const int n = static_cast<int>(::send(to_socket(handle), data + sent, static_cast<std::size_t>(chunk), 0));
+    const int n = static_cast<int>(::send(to_socket(handle), data + sent, static_cast<std::size_t>(chunk), kSendFlags));
+    if (n < 0 && errno == EINTR) continue;
 #endif
     if (n <= 0) return false;
     sent += static_cast<std::size_t>(n);
@@ -75,6 +103,7 @@ bool recv_exact(std::int64_t handle, u8* data, std::size_t size) {
     const int n = ::recv(to_socket(handle), reinterpret_cast<char*>(data + got), chunk, 0);
 #else
     const int n = static_cast<int>(::recv(to_socket(handle), data + got, static_cast<std::size_t>(chunk), 0));
+    if (n < 0 && errno == EINTR) continue;
 #endif
     if (n <= 0) return false;
     got += static_cast<std::size_t>(n);
@@ -93,6 +122,12 @@ void put_u32(u8* p, u32 v) {
 
 void put_u64(u8* p, u64 v) {
   for (int i = 0; i < 8; ++i) p[i] = static_cast<u8>((v >> (8 * i)) & 0xFF);
+}
+
+// The payload has a bound of its own; the frame as a whole has one as well.
+bool frame_exceeds(std::size_t payload_bytes, const Limits& limits) {
+  return payload_bytes > limits.max_frame_payload_bytes ||
+         payload_bytes + kFrameHeaderBytes > limits.max_frame_bytes;
 }
 
 u16 get_u16(const u8* p) { return static_cast<u16>(p[0]) | static_cast<u16>(static_cast<u16>(p[1]) << 8); }
@@ -214,6 +249,16 @@ void FramedConnection::poison(Status reason) {
   close();
 }
 
+void FramedConnection::finish_sending() {
+  const std::int64_t handle = handle_.load();
+  if (handle == kInvalid) return;
+#if defined(_WIN32)
+  (void)::shutdown(to_socket(handle), SD_SEND);
+#else
+  (void)::shutdown(to_socket(handle), SHUT_WR);
+#endif
+}
+
 Status FramedConnection::poison_reason() const {
   std::lock_guard<std::mutex> lock(reason_mu_);
   return poison_reason_;
@@ -237,7 +282,7 @@ Status FramedConnection::send(const Frame& frame, const Limits& limits) {
   }
   const std::int64_t handle = handle_.load();
   if (handle == kInvalid) return Status::of(ErrorCode::BackendUnavailable, "connection is closed");
-  if (frame.payload.size() > limits.max_frame_payload_bytes) {
+  if (frame_exceeds(frame.payload.size(), limits)) {
     return Status::of(ErrorCode::Oversized, "frame payload above configured bound");
   }
   u32 payload_len = 0;
@@ -292,7 +337,7 @@ Status FramedConnection::receive(Frame& frame, const Limits& limits) {
   const u64 request_id = get_u64(header + 8);
   const u32 payload_len = get_u32(header + 16);
   const u32 expected_crc = get_u32(header + 20);
-  if (payload_len > limits.max_frame_payload_bytes) {
+  if (frame_exceeds(payload_len, limits)) {
     poison(Status::of(ErrorCode::Oversized, "frame payload above configured bound"));
     return Status::of(ErrorCode::Oversized, "frame payload above configured bound");
   }
@@ -334,7 +379,7 @@ Status FramedConnection::connect_to(const std::string& host, u16 port) {
   for (addrinfo* it = result; it != nullptr; it = it->ai_next) {
     native_socket s = ::socket(it->ai_family, it->ai_socktype, it->ai_protocol);
     if (to_handle(s) == kInvalid) continue;
-    if (::connect(s, it->ai_addr, static_cast<int>(it->ai_addrlen)) == 0) {
+    if (::connect(s, it->ai_addr, static_cast<address_length>(it->ai_addrlen)) == 0) {
       connected = to_handle(s);
       break;
     }
@@ -350,7 +395,7 @@ Status FramedConnection::connect_to(const std::string& host, u16 port) {
 Status FramedConnection::connect_loopback(u16 port, u32 retries, u64 retry_delay_ms) {
   for (u32 attempt = 0; attempt <= retries; ++attempt) {
     Status s = connect_to("127.0.0.1", port);
-    if (s.ok()) return s;
+    if (s.ok() || s.code() == ErrorCode::InvalidState) return s;
     if (attempt < retries) {
       std::this_thread::sleep_for(std::chrono::milliseconds(retry_delay_ms));
     }
@@ -410,7 +455,12 @@ Status FrameListener::accept(FramedConnection& connection) {
   const std::int64_t handle = handle_.load();
   if (handle == kInvalid) return Status::of(ErrorCode::InvalidState, "listener is closed");
   native_socket s = ::accept(to_socket(handle), nullptr, nullptr);
-  if (to_handle(s) == kInvalid) return Status::of(ErrorCode::IoFailure, "accept failed");
+  if (to_handle(s) == kInvalid) {
+    if (listener_unusable()) {
+      return Status::of(ErrorCode::InvalidState, "listener can no longer accept connections");
+    }
+    return Status::of(ErrorCode::IoFailure, "accept failed");
+  }
   connection = FramedConnection::adopt(to_handle(s));
   connection.set_nodelay(true);
   return Status::success();

@@ -19,9 +19,24 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "pacing/pacing.hpp"
 
 namespace pf_test {
+
+// Several test programs run at the same time, and their counters all start at zero.
+inline std::string process_tag() {
+#if defined(_WIN32)
+  return std::to_string(_getpid());
+#else
+  return std::to_string(getpid());
+#endif
+}
 
 // RAII temporary directory. Removed recursively on destruction so a test run
 // leaves no debris behind.
@@ -31,7 +46,7 @@ class TempDir {
     static std::atomic<std::uint64_t> counter{0};
     const std::uint64_t n = counter.fetch_add(1);
     path_ = (std::filesystem::temp_directory_path() /
-             ("pacing_fabric_test_" + label + "_" + std::to_string(n)))
+             ("pacing_fabric_test_" + label + "_" + process_tag() + "_" + std::to_string(n)))
                 .string();
     std::error_code ec;
     std::filesystem::remove_all(path_, ec);

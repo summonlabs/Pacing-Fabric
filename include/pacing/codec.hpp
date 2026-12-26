@@ -137,7 +137,11 @@ class ByteReader {
     return v;
   }
 
-  bool boolean() { return u8v() != 0; }
+  bool boolean() {
+    const u8 v = u8v();
+    if (v > 1) fail(Status::of(ErrorCode::MalformedInput, "encoded flag is neither 0 nor 1"));
+    return v == 1;
+  }
 
   std::string str(std::size_t max_len = ByteWriter::kMaxStringBytes) {
     const u32 n = u32v();

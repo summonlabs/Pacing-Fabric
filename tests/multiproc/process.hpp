@@ -27,7 +27,11 @@ class Child {
   static bool spawn(const std::string& executable, const std::vector<std::string>& arguments,
                     Child& out);
 
+#if defined(_WIN32)
   [[nodiscard]] bool valid() const noexcept { return process_ != nullptr; }
+#else
+  [[nodiscard]] bool valid() const noexcept { return pid_ != 0; }
+#endif
   [[nodiscard]] unsigned long pid() const noexcept { return pid_; }
 
   // True while the child process is still alive.
@@ -47,9 +51,17 @@ class Child {
 
 #if defined(_WIN32)
   void* process_{nullptr};
+#else
+  // Set once the exit of the child has been collected.
+  mutable bool ended_{false};
+  mutable int status_{0};
 #endif
   unsigned long pid_{0};
 };
+
+// Runs a program to its own end and collects what it wrote to its two streams.
+bool run(const std::string& executable, const std::vector<std::string>& arguments, int& exit_code,
+         std::string& output, std::string& errors);
 
 // Returns a loopback port that was free at the moment of the call.
 std::uint16_t pick_free_loopback_port();

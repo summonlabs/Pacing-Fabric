@@ -51,6 +51,7 @@ class SyntheticPacingBackend final : public IPacingBackend {
     u64 burst_bytes{0};
     u64 interval_ns{0};
     u64 backend_seq{0};
+    EnvelopeRef envelope{};
     Epoch epoch{};
   };
 
@@ -60,6 +61,7 @@ class SyntheticPacingBackend final : public IPacingBackend {
   std::unordered_map<u64, Installed> installed_;
   BackendStats stats_{};
   u64 sequence_{0};
+  Epoch epoch_{};  // newest epoch announced by rebind_epoch
 };
 
 // Locally configured upstream rate authority. This is a stand-in for an

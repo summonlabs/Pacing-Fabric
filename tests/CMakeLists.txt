@@ -35,6 +35,27 @@ foreach(extra_test test_lifecycle test_governance test_persistence test_concurre
   endif()
 endforeach()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/multiproc/test_multiproc.cpp")
+# The multiprocess suite starts the programs of the tools directory.
+if(PACING_FABRIC_BUILD_TOOLS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/multiproc/test_multiproc.cpp")
   add_subdirectory(multiproc)
 endif()
+
+# One case for each documented promise that was once broken.
+foreach(part storage network governor rules tools)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_contract_${part}.cpp")
+    set(target test_contract_${part})
+    pf_add_unit_test(${target} test_contract_${part}.cpp multiproc/process.cpp)
+    target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/multiproc)
+    if(PACING_FABRIC_BUILD_TOOLS)
+      target_compile_definitions(${target} PRIVATE
+        PF_DAEMON_EXE="$<TARGET_FILE:pacingd>"
+        PF_AGENT_EXE="$<TARGET_FILE:pacing-agent>"
+        PF_CTL_EXE="$<TARGET_FILE:pacingctl>")
+      add_dependencies(${target} pacingd pacing-agent pacingctl)
+    endif()
+    if(PACING_FABRIC_BUILD_BENCH)
+      target_compile_definitions(${target} PRIVATE PF_BENCH_EXE="$<TARGET_FILE:bench_pacing>")
+      add_dependencies(${target} bench_pacing)
+    endif()
+  endif()
+endforeach()

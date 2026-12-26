@@ -7,10 +7,16 @@
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <memory>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "pacing/pacing.hpp"
@@ -38,18 +44,56 @@ void usage() {
                "               [--grant-generation N] [--backend-id N] [--name NAME] [--quiet]\n");
 }
 
+// Digits only, the whole text, and nothing that does not fit: a sign, a blank
+// or a value above the type is refused instead of becoming another number.
 bool parse_u64(const char* text, pacing::u64& out) {
-  if (text == nullptr || *text == '\0') return false;
-  char* end = nullptr;
-  const unsigned long long value = std::strtoull(text, &end, 10);
-  if (end == nullptr || *end != '\0') return false;
-  out = static_cast<pacing::u64>(value);
+  if (text == nullptr) return false;
+  const char* const end = text + std::strlen(text);
+  pacing::u64 value = 0;
+  const auto parsed = std::from_chars(text, end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+  out = value;
   return true;
 }
 
+// Zero is never a valid identity.
+bool parse_identity(const char* text, pacing::u64& out) { return parse_u64(text, out) && out != 0; }
+
+// An empty text or the next option is a missing value: an empty directory would
+// silently switch durability off.
+bool parse_text(const char* text, std::string& out) {
+  if (text == nullptr || *text == '\0' || std::strncmp(text, "--", 2) == 0) return false;
+  out = text;
+  return true;
+}
+
+// Whoever waits for this file reads it the moment it exists, so it is written
+// under another name and appears complete.
+bool write_port_file(const std::string& path, unsigned port) {
+  const std::string pending = path + ".tmp";
+  std::FILE* file = std::fopen(pending.c_str(), "wb");
+  if (file == nullptr) return false;
+  const bool written = std::fprintf(file, "%u\n", port) > 0;
+  const bool closed = std::fclose(file) == 0;
+  std::error_code ec;
+  if (written && closed) {
+    // A reader that has an earlier file open delays the replacement for a moment.
+    for (int attempt = 0; attempt < 200; ++attempt) {
+      std::filesystem::rename(pending, path, ec);
+      if (!ec) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  std::filesystem::remove(pending, ec);
+  return false;
+}
+
 bool parse_options(int argc, char** argv, Options& options) {
+  std::vector<std::string> seen;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
+    if (std::find(seen.begin(), seen.end(), arg) != seen.end()) return false;
+    seen.push_back(arg);
     const char* next = (i + 1 < argc) ? argv[i + 1] : nullptr;
     if (arg == "--port") {
       pacing::u64 value = 0;
@@ -57,22 +101,19 @@ bool parse_options(int argc, char** argv, Options& options) {
       options.port = static_cast<pacing::u16>(value);
       ++i;
     } else if (arg == "--port-file") {
-      if (next == nullptr) return false;
-      options.port_file = next;
+      if (!parse_text(next, options.port_file)) return false;
       ++i;
     } else if (arg == "--durable") {
-      if (next == nullptr) return false;
-      options.durable_directory = next;
+      if (!parse_text(next, options.durable_directory)) return false;
       ++i;
     } else if (arg == "--name") {
-      if (next == nullptr) return false;
-      options.name = std::string(next).substr(0, 64);
+      if (!parse_text(next, options.name) || options.name.size() > 64) return false;
       ++i;
     } else if (arg == "--instance") {
-      if (!parse_u64(next, options.instance)) return false;
+      if (!parse_identity(next, options.instance)) return false;
       ++i;
     } else if (arg == "--resource") {
-      if (!parse_u64(next, options.resource)) return false;
+      if (!parse_identity(next, options.resource)) return false;
       ++i;
     } else if (arg == "--ceiling-bps") {
       if (!parse_u64(next, options.ceiling_bps)) return false;
@@ -84,7 +125,7 @@ bool parse_options(int argc, char** argv, Options& options) {
       if (!parse_u64(next, options.grant_generation)) return false;
       ++i;
     } else if (arg == "--backend-id") {
-      if (!parse_u64(next, options.backend_id)) return false;
+      if (!parse_identity(next, options.backend_id)) return false;
       ++i;
     } else if (arg == "--quiet") {
       options.quiet = true;
@@ -113,7 +154,8 @@ int main(int argc, char** argv) {
   // it was configured with and the fabric can only read it back.
   pacing::StaticRateAuthority authority;
   pacing::RateGrant grant{};
-  grant.ref = pacing::GrantRef{pacing::GrantId::from(1), pacing::Generation::from(1)};
+  grant.ref = pacing::GrantRef{pacing::GrantId::from(1),
+                               pacing::Generation::from(options.grant_generation)};
   grant.resource = pacing::ResourceId::from(options.resource);
   grant.ceiling_bps = options.ceiling_bps;
   grant.floor_bps = options.floor_bps;
@@ -130,6 +172,23 @@ int main(int argc, char** argv) {
   config.envelope_lifetime_ns = 2'000'000'000ull;
 
   pacing::PacingFabric fabric(config, authority, clock);
+
+  pacing::ControlServer::Config server_config{};
+  server_config.port = options.port;
+  server_config.name = options.name;
+  server_config.max_connections = 64;
+  pacing::ControlServer server(server_config, fabric);
+
+  // The port comes first: a start that cannot serve must not take over the
+  // durable state, because every takeover advances its epoch. Connections are
+  // answered only once run() is reached.
+  pacing::u16 bound_port = 0;
+  const pacing::Status started = server.start(bound_port);
+  if (!started.ok()) {
+    std::fprintf(stderr, "pacingd: listen failed: %s\n", started.to_string().c_str());
+    return 6;
+  }
+
   const pacing::Status initialized = fabric.initialize();
   if (!initialized.ok()) {
     std::fprintf(stderr, "pacingd: fabric initialisation failed: %s\n", initialized.to_string().c_str());
@@ -145,27 +204,9 @@ int main(int argc, char** argv) {
     return 5;
   }
 
-  pacing::ControlServer::Config server_config{};
-  server_config.port = options.port;
-  server_config.name = options.name;
-  server_config.max_connections = 64;
-  pacing::ControlServer server(server_config, fabric);
-
-  pacing::u16 bound_port = 0;
-  const pacing::Status started = server.start(bound_port);
-  if (!started.ok()) {
-    std::fprintf(stderr, "pacingd: listen failed: %s\n", started.to_string().c_str());
-    return 6;
-  }
-
-  if (!options.port_file.empty()) {
-    std::FILE* file = std::fopen(options.port_file.c_str(), "wb");
-    if (file == nullptr) {
-      std::fprintf(stderr, "pacingd: cannot write port file\n");
-      return 7;
-    }
-    std::fprintf(file, "%u\n", static_cast<unsigned>(bound_port));
-    std::fclose(file);
+  if (!options.port_file.empty() && !write_port_file(options.port_file, bound_port)) {
+    std::fprintf(stderr, "pacingd: cannot write port file\n");
+    return 7;
   }
 
   if (!options.quiet) {

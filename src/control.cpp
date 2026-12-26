@@ -3,6 +3,9 @@
 
 #include "pacing/control.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -12,6 +15,9 @@ namespace pacing {
 namespace {
 
 constexpr std::size_t kControlCapacity = 1u << 20;
+
+// Refused connections that are kept open until their client has read the reason.
+constexpr std::size_t kRefusedKept = 64;
 
 ControlResponse failure(ErrorCode code, std::string_view detail) {
   ControlResponse response{};
@@ -24,6 +30,39 @@ ControlResponse success() {
   ControlResponse response{};
   response.code = ErrorCode::Ok;
   return response;
+}
+
+// Operations whose request consists of the stamp alone.
+bool takes_no_fields(Operation op) noexcept {
+  return op == Operation::Epoch || op == Operation::Stats || op == Operation::AdvanceEpoch ||
+         op == Operation::Backends || op == Operation::Recover || op == Operation::Stop;
+}
+
+// Sends one request and waits for the answer to exactly this request. After a
+// failed exchange the stream may still deliver a late answer, which the next
+// request would take for its own, so the connection is closed.
+Status exchange(FramedConnection& connection, const Frame& request, const Limits& limits,
+                ControlResponse& response) {
+  Status sent = connection.send(request, limits);
+  if (!sent) return sent;
+  Frame reply{};
+  Status received = connection.receive(reply, limits);
+  if (!received) return received;
+  const bool fault = reply.type == FrameType::Fault;
+  const bool connection_refused = fault && reply.request_id == 0;
+  if ((!fault && reply.type != FrameType::Response) ||
+      (reply.request_id != request.request_id && !connection_refused)) {
+    connection.close();
+    return Status::of(ErrorCode::MalformedInput, "reply does not answer the request");
+  }
+  ByteReader reader(std::span<const u8>(reply.payload.data(), reply.payload.size()));
+  Status decoded = decode_response(reader, limits, response);
+  if (!decoded || !reader.exhausted() || fault != (response.code != ErrorCode::Ok)) {
+    connection.close();
+    return Status::of(ErrorCode::MalformedInput, "reply payload is malformed");
+  }
+  if (connection_refused) connection.close();
+  return Status::success();
 }
 
 }  // namespace
@@ -69,6 +108,9 @@ void encode_response(ByteWriter& writer, const ControlResponse& response) {
 Status decode_response(ByteReader& reader, const Limits& limits, ControlResponse& out) {
   const u16 raw_code = reader.u16v();
   if (!reader.ok()) return reader.status();
+  if (raw_code > static_cast<u16>(ErrorCode::ClockRegression)) {
+    return Status::of(ErrorCode::MalformedInput, "response error code out of range");
+  }
   out.code = static_cast<ErrorCode>(raw_code);
   out.detail = reader.str(limits.max_explanation_bytes);
   if (!reader.ok()) return reader.status();
@@ -118,9 +160,9 @@ ControlResponse ControlDispatcher::stale_check(const ControlRequest& request) co
     return failure(ErrorCode::StaleEpoch, "request epoch is not the current coordinator epoch");
   }
   const BootId current_boot = fabric_.boot();
-  if (request.stamp.boot_nonce != 0 && request.stamp.boot_nonce != current_boot.nonce) {
+  if (request.stamp.boot_counter != current_boot.counter || request.stamp.boot_nonce != current_boot.nonce) {
     stale_rejections_.fetch_add(1);
-    return failure(ErrorCode::StaleBoot, "request boot nonce is not the current coordinator boot");
+    return failure(ErrorCode::StaleBoot, "request boot is not the current coordinator boot");
   }
   return success();
 }
@@ -128,13 +170,19 @@ ControlResponse ControlDispatcher::stale_check(const ControlRequest& request) co
 ControlResponse ControlDispatcher::dispatch(const ControlRequest& request) {
   requests_served_.fetch_add(1);
 
-  if (request.op != Operation::Epoch && request.op != Operation::Stop) {
+  if (request.op != Operation::Epoch) {
     ControlResponse stale = stale_check(request);
     if (stale.code != ErrorCode::Ok) {
       requests_refused_.fetch_add(1);
       return stale;
     }
   }
+  if (takes_no_fields(request.op) && !request.fields.empty()) {
+    return failure(ErrorCode::MalformedInput, "operation takes no fields");
+  }
+  // The epoch can advance between the check above and the operation. Whatever
+  // would act on the new epoch is therefore told which one the caller meant.
+  const Epoch stamped = Epoch::from(request.stamp.epoch);
 
   switch (request.op) {
     case Operation::Epoch: {
@@ -164,7 +212,7 @@ ControlResponse ControlDispatcher::dispatch(const ControlRequest& request) {
       if (!reader.ok() || !reader.exhausted()) {
         return failure(ErrorCode::MalformedInput, "bind-flow fields are malformed");
       }
-      Status s = fabric_.bind_flow(binding);
+      Status s = fabric_.bind_flow(binding, stamped);
       if (!s) return failure(s.code(), s.detail());
       auto stored = fabric_.binding(binding.flow);
       if (!stored) return failure(stored.code(), stored.status().detail());
@@ -182,7 +230,7 @@ ControlResponse ControlDispatcher::dispatch(const ControlRequest& request) {
         return failure(decoded.ok() ? ErrorCode::MalformedInput : decoded.code(),
                        decoded.ok() ? "publish-policy fields have trailing bytes" : decoded.detail());
       }
-      auto published = fabric_.publish_policy(std::move(policy));
+      auto published = fabric_.publish_policy(std::move(policy), stamped);
       if (!published) return failure(published.code(), published.status().detail());
       ControlResponse response = success();
       ByteWriter writer(64);
@@ -199,6 +247,10 @@ ControlResponse ControlDispatcher::dispatch(const ControlRequest& request) {
       }
       auto envelope = fabric_.derive_envelope(flow);
       if (!envelope) return failure(envelope.code(), envelope.status().detail());
+      if (envelope.value().authority.epoch != stamped) {
+        stale_rejections_.fetch_add(1);
+        return failure(ErrorCode::StaleEpoch, "coordinator epoch advanced during the derivation");
+      }
       ControlResponse response = success();
       ByteWriter writer(kControlCapacity);
       encode_envelope(writer, envelope.value());
@@ -245,7 +297,8 @@ ControlResponse ControlDispatcher::dispatch(const ControlRequest& request) {
       const AttemptId attempt = AttemptId::from(reader.u64v());
       const std::string reason = reader.str(limits_.max_explanation_bytes);
       if (!reader.ok() || !reader.exhausted()) {
-        return failure(ErrorCode::MalformedInput, "cancel-attempt fields are malformed");
+        return failure(reader.ok() ? ErrorCode::MalformedInput : reader.status().code(),
+                       "cancel-attempt fields are malformed");
       }
       const Status s = fabric_.cancel_attempt(attempt, reason);
       if (!s) return failure(s.code(), s.detail());
@@ -262,7 +315,8 @@ ControlResponse ControlDispatcher::dispatch(const ControlRequest& request) {
       const EnvelopeRef envelope{EnvelopeId::from(reader.u64v()), Generation::from(reader.u64v())};
       const std::string reason = reader.str(limits_.max_explanation_bytes);
       if (!reader.ok() || !reader.exhausted()) {
-        return failure(ErrorCode::MalformedInput, "revoke-envelope fields are malformed");
+        return failure(reader.ok() ? ErrorCode::MalformedInput : reader.status().code(),
+                       "revoke-envelope fields are malformed");
       }
       const Status s = fabric_.revoke_envelope(envelope, reason);
       if (!s) return failure(s.code(), s.detail());
@@ -312,7 +366,7 @@ ControlResponse ControlDispatcher::dispatch(const ControlRequest& request) {
       return response;
     }
     case Operation::AdvanceEpoch: {
-      const Status s = fabric_.advance_epoch();
+      const Status s = fabric_.advance_epoch(stamped);
       if (!s) return failure(s.code(), s.detail());
       ControlResponse response = success();
       ByteWriter writer(64);
@@ -377,6 +431,10 @@ ControlServer::~ControlServer() {
 Status ControlServer::start(u16& bound_port) {
   std::lock_guard<std::mutex> lock(mu_);
   if (started_) return Status::of(ErrorCode::InvalidState, "server already started");
+  if (stopping_) return Status::of(ErrorCode::InvalidState, "server is stopped");
+  if (!limits_are_coherent(config_.limits)) {
+    return Status::of(ErrorCode::InvalidArgument, "configured limits are incoherent");
+  }
   Status s = listener_.listen_loopback(config_.port, bound_port);
   if (!s) return s;
   started_ = true;
@@ -406,13 +464,26 @@ u32 ControlServer::active_connections() const {
 
 Status ControlServer::send_response(const std::shared_ptr<FramedConnection>& connection,
                                     u64 request_id, bool fault, const ControlResponse& response) {
+  ControlResponse bounded = response;
+  if (bounded.detail.size() > config_.limits.max_explanation_bytes) {
+    bounded.detail.resize(config_.limits.max_explanation_bytes);
+  }
   ByteWriter writer(kControlCapacity);
-  encode_response(writer, response);
+  encode_response(writer, bounded);
   if (!writer.ok()) return writer.status();
   Frame frame{};
   frame.type = fault ? FrameType::Fault : FrameType::Response;
   frame.request_id = request_id;
   frame.payload = writer.take();
+  Status sent = connection->send(frame, config_.limits);
+  if (sent.code() != ErrorCode::Oversized) return sent;
+  // Nothing has been written yet. The client learns that the answer does not fit
+  // instead of losing its connection.
+  ByteWriter refusal(kControlCapacity);
+  encode_response(refusal, failure(ErrorCode::Oversized, "answer above the frame bound"));
+  if (!refusal.ok()) return refusal.status();
+  frame.type = FrameType::Fault;
+  frame.payload = refusal.take();
   return connection->send(frame, config_.limits);
 }
 
@@ -480,62 +551,101 @@ void ControlServer::serve(const std::shared_ptr<FramedConnection>& connection) {
 
     const ControlResponse response = dispatcher_.dispatch(request);
     const bool fault = response.code != ErrorCode::Ok;
-    if (!send_response(connection, frame.request_id, fault, response)) break;
-    if (request.op == Operation::Stop) {
+    const Status sent = send_response(connection, frame.request_id, fault, response);
+    if (request.op == Operation::Stop && !fault) {
+      // An accepted stop holds even when its client is already gone.
       // The stop request is the server's own shutdown trigger: it unblocks the
       // accept loop and closes every open connection. Without this the accept
       // loop would wait forever for a listener that nobody closes.
       stop();
       break;
     }
+    if (!sent) break;
   }
 
   connection->close();
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (active_ > 0) --active_;
-    for (auto it = connections_.begin(); it != connections_.end(); ++it) {
-      if (*it == connection) {
-        connections_.erase(it);
-        break;
-      }
+  release(connection);
+}
+
+void ControlServer::release(const std::shared_ptr<FramedConnection>& connection) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (active_ > 0) --active_;
+  for (auto it = connections_.begin(); it != connections_.end(); ++it) {
+    if (*it == connection) {
+      connections_.erase(it);
+      break;
     }
-    idle_cv_.notify_all();
   }
+  idle_cv_.notify_all();
 }
 
 Status ControlServer::run() {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!started_) return Status::of(ErrorCode::InvalidState, "server is not started");
+  }
+  // Every connection has a thread of its own, so both bounds apply.
+  const u32 admitted_at_most =
+      std::min({config_.max_connections, config_.limits.max_connections, config_.limits.max_workers});
+  std::vector<std::shared_ptr<FramedConnection>> refused;
+  Status ended = Status::success();
   for (;;) {
     auto connection = std::make_shared<FramedConnection>();
     Status accepted = listener_.accept(*connection);
     if (!accepted) {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (stopping_) break;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopping_) break;
+      }
+      if (accepted.code() == ErrorCode::InvalidState) {
+        ended = accepted;
+        stop();
+        break;
+      }
       // A transient accept failure (for example a peer that reset the
-      // connection during the handshake) must not end the server.
+      // connection during the handshake) must not end the server. A shortage of
+      // sockets lasts until a connection ends, so the next attempt waits briefly.
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
       continue;
     }
     bool admitted = false;
+    bool stopping = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (!stopping_ && active_ < config_.max_connections) {
+      stopping = stopping_;
+      if (!stopping_ && active_ < admitted_at_most) {
         connections_.push_back(connection);
         ++active_;
         admitted = true;
       }
     }
-    if (!admitted) {
+    if (admitted) {
+      try {
+        std::thread([this, connection] { serve(connection); }).detach();
+        continue;
+      } catch (const std::system_error&) {
+        // No thread is left to serve this client. The others are unaffected.
+        release(connection);
+      }
+    }
+    if (stopping) {
       connection->close();
       continue;
     }
-    std::thread([this, connection] { serve(connection); }).detach();
+    // Closing at once would destroy the reason together with the greeting that is
+    // still on its way, so the connection is only kept from sending any more.
+    (void)send_response(connection, 0, true,
+                        failure(ErrorCode::ResourceExhausted, "coordinator serves no further connection"));
+    connection->finish_sending();
+    if (refused.size() == kRefusedKept) refused.erase(refused.begin());
+    refused.push_back(connection);
   }
 
   std::unique_lock<std::mutex> lock(mu_);
   idle_cv_.wait(lock, [this] { return active_ == 0; });
   lock.unlock();
   listener_.close();
-  return Status::success();
+  return ended;
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +653,8 @@ Status ControlServer::run() {
 // ---------------------------------------------------------------------------
 
 Status ControlClient::connect_loopback(u16 port, u32 retries, u64 retry_delay_ms) {
+  // A new connection is a new stream: what ended the previous one does not bind it.
+  connection_ = FramedConnection{};
   return connection_.connect_loopback(port, retries, retry_delay_ms);
 }
 
@@ -559,21 +671,9 @@ Status ControlClient::handshake(std::string_view agent_name) {
   frame.type = FrameType::Hello;
   frame.request_id = ++request_id_;
   frame.payload = writer.take();
-  Status sent = connection_.send(frame, limits_);
-  if (!sent) return sent;
-
-  Frame reply{};
-  Status received = connection_.receive(reply, limits_);
-  if (!received) return received;
-  if (reply.type != FrameType::Response) {
-    return Status::of(ErrorCode::InvalidState, "server did not answer the handshake with a welcome");
-  }
-  ByteReader reader(std::span<const u8>(reply.payload.data(), reply.payload.size()));
   ControlResponse response{};
-  Status decoded = decode_response(reader, limits_, response);
-  if (!decoded || !reader.exhausted()) {
-    return Status::of(ErrorCode::MalformedInput, "welcome payload is malformed");
-  }
+  Status exchanged = exchange(connection_, frame, limits_, response);
+  if (!exchanged) return exchanged;
   if (response.code != ErrorCode::Ok) {
     return Status::of(response.code, response.detail);
   }
@@ -583,6 +683,7 @@ Status ControlClient::handshake(std::string_view agent_name) {
   bool running = false;
   Status payload = decode_epoch_payload(payload_reader, epoch, boot, running);
   if (!payload || !payload_reader.exhausted()) {
+    connection_.close();
     return Status::of(ErrorCode::MalformedInput, "welcome payload is incomplete");
   }
   stamp_.epoch = epoch.value();
@@ -612,21 +713,9 @@ ControlResponse ControlClient::call_with_stamp(Operation op, const std::vector<u
   frame.type = FrameType::Request;
   frame.request_id = ++request_id_;
   frame.payload = writer.take();
-  Status sent = connection_.send(frame, limits_);
-  if (!sent) return failure(sent.code(), sent.detail());
-
-  Frame reply{};
-  Status received = connection_.receive(reply, limits_);
-  if (!received) return failure(received.code(), received.detail());
-  if (reply.type != FrameType::Response && reply.type != FrameType::Fault) {
-    return failure(ErrorCode::MalformedInput, "unexpected reply frame type");
-  }
-  ByteReader reader(std::span<const u8>(reply.payload.data(), reply.payload.size()));
   ControlResponse response{};
-  Status decoded = decode_response(reader, limits_, response);
-  if (!decoded || !reader.exhausted()) {
-    return failure(ErrorCode::MalformedInput, "reply payload is malformed");
-  }
+  Status exchanged = exchange(connection_, frame, limits_, response);
+  if (!exchanged) return failure(exchanged.code(), exchanged.detail());
   return response;
 }
 
@@ -679,17 +768,19 @@ ControlResponse ControlClient::verify_attempt(AttemptId attempt) {
 }
 
 ControlResponse ControlClient::cancel_attempt(AttemptId attempt, std::string_view reason) {
-  ByteWriter writer(512);
+  ByteWriter writer(kControlCapacity);
   writer.u64v(attempt.value());
   writer.str(reason);
+  if (!writer.ok()) return failure(writer.status().code(), writer.status().detail());
   return call(Operation::CancelAttempt, writer.take());
 }
 
 ControlResponse ControlClient::revoke_envelope(EnvelopeRef envelope, std::string_view reason) {
-  ByteWriter writer(512);
+  ByteWriter writer(kControlCapacity);
   writer.u64v(envelope.id.value());
   writer.u64v(envelope.generation.value());
   writer.str(reason);
+  if (!writer.ok()) return failure(writer.status().code(), writer.status().detail());
   return call(Operation::RevokeEnvelope, writer.take());
 }
 

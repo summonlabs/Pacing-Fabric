@@ -38,7 +38,9 @@ struct Limits {
   u32 max_journal_records{1u << 20};
   u64 max_journal_bytes{256ull << 20};  // 256 MiB before mandatory compaction
   u64 max_durable_record_bytes{1ull << 20};
-  u32 max_compaction_batch{1u << 16};
+  // Holds every table at the bounds above, each envelope with its revocation.
+  // State that does not fit can neither be compacted nor saved any more.
+  u32 max_compaction_batch{6u << 20};
 
   // Transport bounds. A frame larger than this is rejected before allocation.
   u32 max_frame_bytes{1u << 20};

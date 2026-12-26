@@ -129,9 +129,13 @@ class PacingFabric {
   // Advances the coordinator epoch, fences every record stamped with an older
   // epoch, and instructs registered backends to discard stale-epoch state.
   [[nodiscard]] Status advance_epoch();
+  // The same for a caller that decided under a known epoch: refused with
+  // StaleEpoch when the coordinator has moved past it in the meantime.
+  [[nodiscard]] Status advance_epoch(Epoch expected);
 
   // --- bindings ----------------------------------------------------------
   [[nodiscard]] Status bind_flow(FlowBinding binding);
+  [[nodiscard]] Status bind_flow(FlowBinding binding, Epoch expected);
   [[nodiscard]] Status unbind_flow(FlowId flow);
   [[nodiscard]] StatusOr<FlowBinding> binding(FlowId flow) const;
 
@@ -142,6 +146,7 @@ class PacingFabric {
 
   // --- policy ------------------------------------------------------------
   [[nodiscard]] StatusOr<PolicyRef> publish_policy(PacingPolicy policy);
+  [[nodiscard]] StatusOr<PolicyRef> publish_policy(PacingPolicy policy, Epoch expected);
   Status remove_policy(PolicyId id);
   [[nodiscard]] StatusOr<PacingPolicy> policy(PolicyId id) const;
 
@@ -195,6 +200,21 @@ class PacingFabric {
     PacingPolicy policy{};
     RateGrant grant{};
     AuthorityVector vector{};
+    bool upstream_synthetic{false};
+  };
+
+  // A registered backend, with the descriptor it stated at registration so that
+  // it never has to be asked again while a lock is held.
+  struct BackendEntry {
+    BackendId id{};
+    BackendPtr handle{};
+    BackendDescriptor descriptor{};
+  };
+
+  // Pacing that has to be withdrawn once the state lock is released.
+  struct Withdrawal {
+    BackendPtr backend{};
+    ApplyRequest request{};
   };
 
   // Fetches binding + policy under the lock, performs the external rate
@@ -207,6 +227,12 @@ class PacingFabric {
   [[nodiscard]] Instant sample_clock() const noexcept;
   [[nodiscard]] bool clock_regressed() const noexcept;
   [[nodiscard]] Status require_trustworthy_clock() const;
+  // Samples the clock and refuses the instant when time went backwards.
+  [[nodiscard]] StatusOr<Instant> trusted_now() const;
+
+  // Refuses a caller whose epoch is no longer the current one. An epoch of zero
+  // names none and is not compared.
+  [[nodiscard]] Status require_epoch_locked(Epoch expected) const;
 
  public:
   // True once the injected clock has been observed moving backwards. While set,
@@ -224,22 +250,42 @@ class PacingFabric {
   [[nodiscard]] BackendPtr backend_ptr(BackendId id) const;
 
   [[nodiscard]] Status journal_record(DurableRecordType type, std::vector<u8> payload, u64 timestamp_ns);
-  [[nodiscard]] Status maybe_checkpoint_locked();
-  [[nodiscard]] Status recover_locked();
-  [[nodiscard]] Status advance_epoch_locked(Instant now);
-  void evict_and_compact_locked();
+  [[nodiscard]] Status maybe_checkpoint_locked(u64 timestamp_ns);
+  [[nodiscard]] Status recover_locked(Instant now);
+  // Starts a new incarnation over the state in memory: the epoch and the boot
+  // advance and nothing that was in force stays in force.
+  [[nodiscard]] Status take_over_locked(Instant now);
+  [[nodiscard]] Status advance_epoch_locked(Instant now, std::vector<Withdrawal>& withdrawals);
+  void evict_and_compact_locked(Instant now);
   void compact_envelopes_locked();
   void compact_attempts_locked();
   [[nodiscard]] std::size_t find_existing_attempt(EnvelopeRef envelope, BackendId backend) const;
   [[nodiscard]] StatusOr<std::vector<u8>> encode_attempt_payload(const ApplicationRecord& record);
   [[nodiscard]] StatusOr<std::vector<u8>> encode_envelope_payload(const PacingEnvelope& envelope);
-  [[nodiscard]] Status finalize_evidence_locked(AttemptEntry& entry, const PacingEnvelope& envelope,
-                                                const ReadbackEvidence& evidence, bool readback_ok,
-                                                ErrorCode readback_code, Instant now);
-
+  // Saves the record as it will stand and only then shows it in the ledger. A
+  // record that could not be saved changes nothing.
+  [[nodiscard]] Status commit_record_locked(AttemptEntry& entry, ApplicationRecord next);
+  // For a change that only takes assertions back: the ledger shows it even when
+  // it could not be saved, and the failure is still returned.
+  [[nodiscard]] Status close_record_locked(AttemptEntry& entry, ApplicationRecord next);
+  void adopt_record_locked(AttemptEntry& entry, ApplicationRecord next);
+  // Ends an attempt whose outcome could not be saved: no effect is asserted.
+  void fail_unsaved_locked(AttemptEntry& entry, const Status& refusal, Instant now);
+  // What the ledger may say about an attempt after this readback.
+  [[nodiscard]] static ApplicationRecord judge_evidence(ApplicationRecord record, const PacingEnvelope& envelope,
+                                                        const Status& readback_status,
+                                                        const ReadbackEvidence& evidence, Instant now);
+  void count_outcome_locked(ApplicationState before, ApplicationState after);
+  // Shared second half of verify_attempt and revalidate: re-checks authority
+  // after the backend answered and folds the evidence back into the ledger.
+  [[nodiscard]] Status settle_evidence(const ApplicationRecord& seen, const PacingEnvelope& envelope,
+                                       const BackendPtr& backend, const ApplyRequest& request,
+                                       const Status& readback_status, const ReadbackEvidence& evidence,
+                                       Instant now, bool revalidating);
+  [[nodiscard]] static Status withdraw_all(const std::vector<Withdrawal>& withdrawals, std::string_view reason);
   void emit(FabricEvent event) noexcept;
-  void apply_transition(ApplicationRecord& record, ApplicationState next, Instant now, ErrorCode reason,
-                        std::string detail);
+  static void apply_transition(ApplicationRecord& record, ApplicationState next, Instant now, ErrorCode reason,
+                               std::string detail);
 
   // RAII guard proving that a coordinator operation is in flight. Shutdown
   // waits for the count to drain, releasing the lock while it waits, so an
@@ -276,7 +322,6 @@ class PacingFabric {
   std::size_t attempt_scan_hint_{0};
   BootId boot_{};
   Epoch epoch_{};
-  u64 boot_nonce_counter_{0};
   u64 durable_sequence_{0};
   mutable std::mutex clock_mu_{};
   mutable u64 last_observed_ns_{0};
@@ -291,7 +336,7 @@ class PacingFabric {
   std::unordered_map<u64, std::size_t> attempt_index_{};
   std::unordered_map<u64, std::vector<AttemptId>> attempts_by_envelope_{};
 
-  std::vector<std::pair<BackendId, BackendPtr>> backends_{};
+  std::vector<BackendEntry> backends_{};
 
   IdMinter envelope_ids_{};
   IdMinter attempt_ids_{};

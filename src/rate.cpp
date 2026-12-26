@@ -41,9 +41,8 @@ bool derive_interval_ns(u64 quantum_bytes, u64 rate_bps, u64& interval_ns) noexc
   if (quantum_bytes == 0 || rate_bps == 0) return false;
   // interval = ceil(quantum_bytes * 8 * 1e9 / rate_bps). Rounding the interval
   // up guarantees the realized rate never exceeds the requested rate.
-  u64 numerator_ns = 0;
-  if (!checked::mul(quantum_bytes, kBitsPerByte * kNanosPerSecond, numerator_ns)) return false;
-  return checked::mul_div_ceil(numerator_ns, 1, rate_bps, interval_ns) && interval_ns != 0;
+  return checked::mul_div_ceil(quantum_bytes, kBitsPerByte * kNanosPerSecond, rate_bps, interval_ns) &&
+         interval_ns != 0;
 }
 
 bool burst_capacity_bytes(u64 rate_bps, u64 horizon_ns, u64& out) noexcept {
@@ -51,16 +50,13 @@ bool burst_capacity_bytes(u64 rate_bps, u64 horizon_ns, u64& out) noexcept {
     out = 0;
     return true;
   }
-  u64 bits = 0;
-  if (!checked::mul(rate_bps, horizon_ns, bits)) return false;
-  return checked::mul_div_floor(bits, 1, kBitsPerByte * kNanosPerSecond, out);
+  // The product needs 128 bits: 400 Gbps over the default horizon exceeds 64.
+  return checked::mul_div_floor(rate_bps, horizon_ns, kBitsPerByte * kNanosPerSecond, out);
 }
 
 bool Cadence::effective_rate_bps(u64& out) const noexcept {
   if (window_ns == 0) return false;
-  u64 bits = 0;
-  if (!checked::mul(bytes_per_window, kBitsPerByte * kNanosPerSecond, bits)) return false;
-  return checked::mul_div_floor(bits, 1, window_ns, out);
+  return checked::mul_div_floor(bytes_per_window, kBitsPerByte * kNanosPerSecond, window_ns, out);
 }
 
 std::string Cadence::to_string() const {

@@ -3,7 +3,9 @@
 
 #include "pacing/explain.hpp"
 
+#include <algorithm>
 #include <string>
+#include <string_view>
 
 namespace pacing {
 namespace {
@@ -26,15 +28,46 @@ void append_field(std::string& out, const char* key, bool value) {
   append_field(out, key, std::string(value ? "true" : "false"));
 }
 
+// Length of the well-formed UTF-8 sequence that starts at pos, or 0 when the
+// bytes there are not UTF-8.
+std::size_t utf8_length(std::string_view in, std::size_t pos) noexcept {
+  const auto at = [in](std::size_t i) noexcept {
+    return i < in.size() ? static_cast<unsigned>(static_cast<unsigned char>(in[i])) : 0u;
+  };
+  const auto within = [&at](std::size_t i, unsigned low, unsigned high) noexcept {
+    return at(i) >= low && at(i) <= high;
+  };
+  const unsigned lead = at(pos);
+  if (lead < 0x80u) return 1;
+  if (lead >= 0xC2u && lead <= 0xDFu) return within(pos + 1, 0x80u, 0xBFu) ? 2 : 0;
+  if (lead >= 0xE0u && lead <= 0xEFu) {
+    const bool second = within(pos + 1, lead == 0xE0u ? 0xA0u : 0x80u, lead == 0xEDu ? 0x9Fu : 0xBFu);
+    return second && within(pos + 2, 0x80u, 0xBFu) ? 3 : 0;
+  }
+  if (lead >= 0xF0u && lead <= 0xF4u) {
+    const bool second = within(pos + 1, lead == 0xF0u ? 0x90u : 0x80u, lead == 0xF4u ? 0x8Fu : 0xBFu);
+    return second && within(pos + 2, 0x80u, 0xBFu) && within(pos + 3, 0x80u, 0xBFu) ? 4 : 0;
+  }
+  return 0;
+}
+
+// Escapes at most limit bytes of a value. JSON text is UTF-8, so a character is
+// never cut and bytes that are not UTF-8 become the replacement character.
 std::string json_escape(const std::string& in, std::size_t limit) {
   std::string out;
-  out.reserve(in.size() + 8);
-  std::size_t emitted = 0;
-  for (const char ch : in) {
-    if (emitted >= limit) {
+  out.reserve(std::min(in.size(), limit) + 8);
+  std::size_t length = 0;
+  for (std::size_t pos = 0; pos < in.size(); pos += length) {
+    length = std::max<std::size_t>(utf8_length(in, pos), 1);
+    if (pos + length > limit) {
       out += "...";
       break;
     }
+    if (length > 1) {
+      out.append(in, pos, length);
+      continue;
+    }
+    const char ch = in[pos];
     const unsigned char uc = static_cast<unsigned char>(ch);
     switch (ch) {
       case '"': out += "\\\""; break;
@@ -48,12 +81,13 @@ std::string json_escape(const std::string& in, std::size_t limit) {
           out += "\\u00";
           out += kHex[(uc >> 4) & 0xF];
           out += kHex[uc & 0xF];
+        } else if (uc >= 0x80) {
+          out += "\\ufffd";
         } else {
           out += ch;
         }
         break;
     }
-    emitted += 1;
   }
   return out;
 }
@@ -86,16 +120,43 @@ void json_flag(std::string& out, const char* key, bool value, bool& first) {
   out += value ? "true" : "false";
 }
 
+// Cuts a rendered JSON object between two members, so that a truncated
+// rendering is still one JSON object and says that it was cut.
+std::string bound_json(std::string text, std::size_t max_bytes) {
+  constexpr std::string_view kMarker = "\"truncated\":true}";
+  if (text.size() <= max_bytes) return text;
+  if (max_bytes <= kMarker.size()) return max_bytes < 2 ? std::string{} : std::string("{}");
+  std::size_t cut = 1;
+  bool in_string = false;
+  for (std::size_t i = 1; i < max_bytes - kMarker.size(); ++i) {
+    if (in_string && text[i] == '\\') {
+      ++i;
+    } else if (text[i] == '"') {
+      in_string = !in_string;
+    } else if (text[i] == ',' && !in_string) {
+      cut = i + 1;
+    }
+  }
+  text.resize(cut);
+  text += kMarker;
+  return text;
+}
+
 }  // namespace
 
 std::string bound_explanation(std::string text, std::size_t max_bytes) {
   if (max_bytes == 0) return std::string{};
   if (text.size() <= max_bytes) return text;
   const std::size_t marker_len = std::char_traits<char>::length(kTruncationMarker);
-  if (max_bytes <= marker_len) return text.substr(0, max_bytes);
-  std::string out = text.substr(0, max_bytes - marker_len);
-  out += kTruncationMarker;
-  return out;
+  // Without room for the marker only its beginning is returned: a piece of the
+  // explanation would look like a complete one.
+  if (max_bytes <= marker_len) return std::string(kTruncationMarker + 1, std::min(max_bytes, marker_len - 1));
+  std::size_t cut = max_bytes - marker_len;
+  // Never cut inside a multi-byte character.
+  for (int i = 0; i < 3 && cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u; ++i) --cut;
+  text.resize(cut);
+  text += kTruncationMarker;
+  return text;
 }
 
 std::string Explanation::to_text(std::size_t max_bytes) const {
@@ -125,6 +186,7 @@ std::string Explanation::to_text(std::size_t max_bytes) const {
     append_field(out, "upstream_revision", grant.revision);
     append_field(out, "authoritative", grant.authoritative);
     append_field(out, "valid_until_ns", grant.valid_until.is_set() ? grant.valid_until.instant().ns() : 0);
+    if (!has_envelope) append_field(out, "upstream_synthetic", upstream_synthetic);
   }
 
   if (has_envelope) {
@@ -166,6 +228,7 @@ std::string Explanation::to_text(std::size_t max_bytes) const {
     append_field(out, "observed_rate_bps", attempt.observed_rate_bps);
     append_field(out, "observed_quantum_bytes", attempt.observed_quantum_bytes);
     append_field(out, "observed_burst_bytes", attempt.observed_burst_bytes);
+    append_field(out, "observed_interval_ns", attempt.observed_interval_ns);
     append_field(out, "backend_seq", attempt.backend_seq);
     append_field(out, "evidence_integrity_ok", attempt.evidence_integrity_ok);
     append_field(out, "reason", std::string(pacing::to_string(attempt.reason)));
@@ -200,6 +263,7 @@ std::string Explanation::to_json(std::size_t max_bytes) const {
     json_number(out, "floor_bps", grant.floor_bps, first);
     json_number(out, "upstream_revision", grant.revision, first);
     json_flag(out, "authoritative", grant.authoritative, first);
+    if (!has_envelope) json_flag(out, "upstream_synthetic", upstream_synthetic, first);
   }
   if (has_envelope) {
     json_number(out, "envelope_id", envelope.ref.id.value(), first);
@@ -233,6 +297,7 @@ std::string Explanation::to_json(std::size_t max_bytes) const {
     json_number(out, "observed_rate_bps", attempt.observed_rate_bps, first);
     json_number(out, "observed_quantum_bytes", attempt.observed_quantum_bytes, first);
     json_number(out, "observed_burst_bytes", attempt.observed_burst_bytes, first);
+    json_number(out, "observed_interval_ns", attempt.observed_interval_ns, first);
     json_number(out, "backend_seq", attempt.backend_seq, first);
     json_flag(out, "evidence_integrity_ok", attempt.evidence_integrity_ok, first);
     json_member(out, "reason", std::string(pacing::to_string(attempt.reason)), first);
@@ -241,7 +306,7 @@ std::string Explanation::to_json(std::size_t max_bytes) const {
     json_member(out, "detail", attempt.detail, first);
   }
   out += "}";
-  return bound_explanation(std::move(out), max_bytes);
+  return bound_json(std::move(out), max_bytes);
 }
 
 }  // namespace pacing

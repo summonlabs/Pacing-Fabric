@@ -184,7 +184,8 @@ model-level derivation properties, a hardening suite that attacks authority mid-
 end-to-end lifecycle, governance (cancel, revoke, fence, revalidate), durability and restart,
 concurrency and races, adversarial input and framing, seeded randomized walks and fuzzing,
 and a multiprocess suite that starts a real `pacingd`, real `pacing-agent` processes and
-a real framed TCP transport, then hard-kills them.
+a real framed TCP transport, then hard-kills them. Five more suites, `test_contract_*`, hold one
+case for each documented promise that was once broken.
 
 The multiprocess suite proves hard process kill and restart, coordinator epoch advancement,
 stale epoch and boot rejection, worker-death isolation, and that malformed or corrupt frames

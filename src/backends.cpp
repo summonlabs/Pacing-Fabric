@@ -6,6 +6,12 @@
 #include <utility>
 
 namespace pacing {
+namespace {
+
+constexpr u64 kMaxRateBps = 400'000'000'000ull;
+constexpr u64 kMaxBurstBytes = 1ull << 30;
+
+}  // namespace
 
 SyntheticPacingBackend::SyntheticPacingBackend(BackendRef ref, std::string name)
     : ref_(ref), name_(std::move(name)) {}
@@ -17,8 +23,8 @@ BackendDescriptor SyntheticPacingBackend::describe() const {
   descriptor.name = name_;
   descriptor.nature = BackendNature::Synthetic;
   descriptor.supports_readback = true;
-  descriptor.max_rate_bps = 400'000'000'000ull;
-  descriptor.max_burst_bytes = 1ull << 30;
+  descriptor.max_rate_bps = kMaxRateBps;
+  descriptor.max_burst_bytes = kMaxBurstBytes;
   descriptor.capability_flags = 1;
   return descriptor;
 }
@@ -26,19 +32,29 @@ BackendDescriptor SyntheticPacingBackend::describe() const {
 Status SyntheticPacingBackend::apply(const ApplyRequest& request, ApplyAck& ack) {
   ack = ApplyAck{};
   ack.attempt = request.attempt;
+  std::lock_guard<std::mutex> lock(mu_);
+  const char* refusal = nullptr;
   if (request.cadence.rate_bps == 0 || request.cadence.interval_ns == 0) {
-    std::lock_guard<std::mutex> lock(mu_);
+    refusal = "cadence is not installable";
+  } else if (request.cadence.rate_bps > kMaxRateBps || request.cadence.burst_bytes > kMaxBurstBytes) {
+    refusal = "cadence is above the limits this backend describes";
+  } else if (request.authority.epoch < epoch_) {
+    // A request that was under way while the epoch advanced must not bring back
+    // what rebind_epoch has just discarded.
+    refusal = "request belongs to an epoch that was already discarded";
+  }
+  if (refusal != nullptr) {
     stats_.applies_rejected += 1;
     ack.accepted = false;
-    ack.detail = "cadence is not installable";
+    ack.detail = refusal;
     return Status::success();
   }
-  std::lock_guard<std::mutex> lock(mu_);
   Installed installed{};
   installed.rate_bps = request.cadence.rate_bps;
   installed.quantum_bytes = request.cadence.quantum_bytes;
   installed.burst_bytes = request.cadence.burst_bytes;
   installed.interval_ns = request.cadence.interval_ns;
+  installed.envelope = request.envelope;
   installed.epoch = request.authority.epoch;
   installed.backend_seq = ++sequence_;
   installed_[request.attempt.value()] = installed;
@@ -56,7 +72,9 @@ Status SyntheticPacingBackend::readback(const ApplyRequest& request, ReadbackEvi
   evidence.observed_at_ns = request.issued_at_ns;
   std::lock_guard<std::mutex> lock(mu_);
   const auto it = installed_.find(request.attempt.value());
-  if (it == installed_.end()) {
+  // What another envelope or another epoch installed is no evidence for this request.
+  if (it == installed_.end() || !(it->second.envelope == request.envelope) ||
+      it->second.epoch != request.authority.epoch) {
     stats_.readbacks_unavailable += 1;
     evidence.present = false;
     return Status::success();
@@ -87,6 +105,7 @@ Status SyntheticPacingBackend::revoke(const ApplyRequest& request, std::string_v
 Status SyntheticPacingBackend::rebind_epoch(Epoch new_epoch, u64& discarded) {
   std::lock_guard<std::mutex> lock(mu_);
   discarded = 0;
+  if (epoch_ < new_epoch) epoch_ = new_epoch;
   for (auto it = installed_.begin(); it != installed_.end();) {
     if (it->second.epoch < new_epoch) {
       it = installed_.erase(it);

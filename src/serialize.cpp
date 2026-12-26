@@ -190,15 +190,15 @@ Status decode_policy(ByteReader& r, const Limits& limits, PacingPolicy& out) {
     if (!r.ok()) return r.status();
     out.exceptions.push_back(ex);
   }
-  if (!out.ref.generation.known()) {
-    // A publication request states an identity, not a revision: the store
-    // assigns the first generation. Shape validation still applies, so a
-    // request cannot smuggle an invalid policy past the decoder.
-    PacingPolicy probe = out;
-    probe.ref.generation = Generation::first();
-    return validate_policy(probe, limits);
-  }
-  return validate_policy(out, limits);
+  PacingPolicy probe = out;
+  // A publication request states an identity, not a revision: the store
+  // assigns the first generation. Shape validation still applies, so a
+  // request cannot smuggle an invalid policy past the decoder.
+  if (!probe.ref.generation.known()) probe.ref.generation = Generation::first();
+  // A policy recorded before its floor was compared with its request still
+  // loads; publishing such a policy is refused by the store.
+  if (probe.rate_bps != 0 && probe.min_rate_bps > probe.rate_bps) probe.rate_bps = probe.min_rate_bps;
+  return validate_policy(probe, limits);
 }
 
 void encode_envelope(ByteWriter& w, const PacingEnvelope& envelope) {
@@ -329,22 +329,25 @@ Status decode_attempt(ByteReader& r, const Limits& limits, ApplicationRecord& ou
   out.worker.incarnation = r.u64v();
   out.worker.nonce = r.u64v();
   out.backend_synthetic = r.boolean();
-  out.reason = static_cast<ErrorCode>(r.u16v());
+  const u16 reason = r.u16v();
   const u8 drift = r.u8v();
-  out.detail = r.str(limits.max_explanation_bytes);
+  // The encoder writes the text as it is. One that is longer than an explanation
+  // must not cost the whole record.
+  out.detail = r.str();
   out.revision = r.u64v();
   out.created_ns = r.u64v();
   out.updated_ns = r.u64v();
   out.requires_revalidation = r.boolean();
   if (!r.ok()) return r.status();
-  if (!out.attempt.valid()) {
+  if (!out.attempt.valid() || !out.envelope.id.valid() || !out.envelope.generation.known()) {
     return Status::of(ErrorCode::MalformedInput, "decoded attempt identity is invalid");
   }
   if (state > static_cast<u8>(ApplicationState::Ambiguous) ||
       last_state > static_cast<u8>(ApplicationState::Ambiguous) ||
       effect > static_cast<u8>(EffectLabel::Mismatched) ||
       evidence > static_cast<u8>(EvidenceKind::Injected) ||
-      drift > static_cast<u8>(AuthorityDrift::Incomplete)) {
+      drift > static_cast<u8>(AuthorityDrift::Incomplete) ||
+      reason > static_cast<u16>(ErrorCode::ClockRegression)) {
     return Status::of(ErrorCode::MalformedInput, "decoded attempt enum discriminator out of range");
   }
   out.state = static_cast<ApplicationState>(state);
@@ -352,6 +355,7 @@ Status decode_attempt(ByteReader& r, const Limits& limits, ApplicationRecord& ou
   out.effect = static_cast<EffectLabel>(effect);
   out.evidence_kind = static_cast<EvidenceKind>(evidence);
   out.drift = static_cast<AuthorityDrift>(drift);
+  out.reason = static_cast<ErrorCode>(reason);
   return Status::success();
 }
 
@@ -403,7 +407,7 @@ void encode_revocation(ByteWriter& w, EnvelopeRef envelope, std::string_view rea
 Status decode_revocation(ByteReader& r, EnvelopeRef& envelope, std::string& reason) {
   envelope.id = EnvelopeId::from(r.u64v());
   envelope.generation = Generation::from(r.u64v());
-  reason = r.str(256);
+  reason = r.str();
   if (!r.ok()) return r.status();
   if (!envelope.id.valid()) {
     return Status::of(ErrorCode::MalformedInput, "decoded revocation has no envelope identity");

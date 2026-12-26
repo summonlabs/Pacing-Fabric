@@ -61,8 +61,15 @@ class BindingRegistry {
     FlowBinding binding{};
     bool live{true};
   };
+  // Slot for a flow the registry does not hold, or nullptr when it is full of
+  // live bindings.
+  Entry* free_slot();
+
   const Limits& limits_;
   std::vector<Entry> bindings_{};
+  // Highest generation of the unbound flows whose slot was used again. New
+  // bindings start above it, so an old envelope never becomes current.
+  Generation retired_{};
 };
 
 }  // namespace pacing

@@ -4,7 +4,9 @@
 #include "pacing/durable.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -14,6 +16,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -26,6 +29,7 @@ namespace {
 
 constexpr u8 kSnapshotMagic[4] = {'P', 'F', 'S', 'N'};
 constexpr u8 kJournalMagic[4] = {'P', 'F', 'J', '1'};
+constexpr u8 kHeaderIsChecksummed = 1;
 
 void put_u32(std::vector<u8>& out, std::size_t offset, u32 v) {
   out[offset + 0] = static_cast<u8>(v & 0xFF);
@@ -103,13 +107,72 @@ void encode_record_header(u8* out, DurableRecordType type, u32 payload_len, u64 
                           u32 payload_crc) {
   out[0] = static_cast<u8>(static_cast<u16>(type) & 0xFF);
   out[1] = static_cast<u8>((static_cast<u16>(type) >> 8) & 0xFF);
-  out[2] = 0;
+  out[2] = kHeaderIsChecksummed;
   out[3] = 0;
   for (int i = 0; i < 4; ++i) out[4 + i] = static_cast<u8>((payload_len >> (8 * i)) & 0xFF);
   for (int i = 0; i < 8; ++i) out[8 + i] = static_cast<u8>((sequence >> (8 * i)) & 0xFF);
   for (int i = 0; i < 8; ++i) out[16 + i] = static_cast<u8>((timestamp >> (8 * i)) & 0xFF);
   for (int i = 0; i < 4; ++i) out[24 + i] = static_cast<u8>((payload_crc >> (8 * i)) & 0xFF);
-  for (int i = 0; i < 4; ++i) out[28 + i] = 0;
+  const u32 header_crc = crc32c(std::span<const u8>(out, 28));
+  for (int i = 0; i < 4; ++i) out[28 + i] = static_cast<u8>((header_crc >> (8 * i)) & 0xFF);
+}
+
+// The payload checksum does not cover the type, the sequence or the timestamp.
+bool record_header_is_intact(const u8* hdr) {
+  if (hdr[2] == kHeaderIsChecksummed && hdr[3] == 0) {
+    return get_u32(hdr + 28) == crc32c(std::span<const u8>(hdr, 28));
+  }
+  return hdr[2] == 0 && hdr[3] == 0 && get_u32(hdr + 28) == 0;
+}
+
+std::vector<u8> journal_header() {
+  std::vector<u8> header(DurableStore::kJournalHeaderBytes, 0);
+  std::memcpy(header.data(), kJournalMagic, 4);
+  put_u32(header, 4, kStateFormatVersion);
+  return header;
+}
+
+enum class ReadOutcome { Read, Missing, Oversized, Failed };
+
+// Reads a whole file. Only a file that does not exist counts as missing; one
+// that cannot be opened or read to its end is a failure.
+ReadOutcome read_whole_file(const std::string& path, u64 bound, std::vector<u8>& bytes) {
+  errno = 0;
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return errno == ENOENT ? ReadOutcome::Missing : ReadOutcome::Failed;
+  u8 chunk[4096];
+  std::size_t got = 0;
+  while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+    if (bytes.size() + got > bound) {
+      std::fclose(f);
+      return ReadOutcome::Oversized;
+    }
+    bytes.insert(bytes.end(), chunk, chunk + got);
+  }
+  const bool complete = std::ferror(f) == 0;
+  std::fclose(f);
+  return complete ? ReadOutcome::Read : ReadOutcome::Failed;
+}
+
+// Largest snapshot that a coordinator with these limits writes and loads again.
+// At the default limits, full tables take about 1.5 GiB.
+u64 snapshot_bound(const Limits& limits) {
+  return limits.max_journal_bytes > UINT64_MAX / 8 ? UINT64_MAX : limits.max_journal_bytes * 8;
+}
+
+// A new or renamed file survives a crash only once its directory entry does.
+// Windows writes the entry through with the rename.
+bool flush_directory(const std::string& directory) {
+#if defined(_WIN32)
+  (void)directory;
+  return true;
+#else
+  const int fd = ::open(directory.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  const bool flushed = ::fsync(fd) == 0;
+  ::close(fd);
+  return flushed;
+#endif
 }
 
 }  // namespace
@@ -187,61 +250,65 @@ Status DurableStore::open() {
     return jrn;
   }
 
-  // Create the journal with a valid header when it does not yet exist.
-  const std::string journal = journal_path();
-  std::error_code exist_ec;
-  const bool exists = std::filesystem::exists(journal, exist_ec) && !exist_ec;
-  if (!exists) {
-    std::FILE* created = std::fopen(journal.c_str(), "wb");
-    if (created == nullptr) return Status::of(ErrorCode::IoFailure, "cannot create journal");
-    u8 header[kJournalHeaderBytes] = {0};
-    std::memcpy(header, kJournalMagic, 4);
-    for (int i = 0; i < 4; ++i) {
-      header[4 + static_cast<std::size_t>(i)] = static_cast<u8>((kStateFormatVersion >> (8 * i)) & 0xFF);
-    }
-    const bool wrote = std::fwrite(header, 1, kJournalHeaderBytes, created) == kJournalHeaderBytes;
-    const bool flushed = wrote && flush_to_stable(created);
-    if (std::fclose(created) != 0) {
-      return Status::of(ErrorCode::IoFailure, "journal header was not made durable");
-    }
-    if (!flushed) return Status::of(ErrorCode::IoFailure, "journal header was not made durable");
+  // journal_bytes_ is the length of the valid prefix. What follows it could not
+  // be replayed, and records appended behind it would be lost at the next start.
+  Status ready = open_journal_at(journal_bytes_);
+  if (!ready) {
+    report_.load_code = ready.code();
+    report_.detail = std::string(ready.detail());
+    return ready;
   }
-
-  std::FILE* f = std::fopen(journal.c_str(), "ab");
-  if (f == nullptr) return Status::of(ErrorCode::IoFailure, "cannot open journal for append");
-  journal_ = f;
   open_ = true;
-
-  std::error_code size_ec;
-  const auto size = std::filesystem::file_size(journal, size_ec);
-  journal_bytes_ = size_ec ? static_cast<u64>(kJournalHeaderBytes) : static_cast<u64>(size);
   report_.load_code = ErrorCode::Ok;
   return Status::success();
 }
 
-Status DurableStore::load_snapshot() {
-  const std::string path = snapshot_path();
+Status DurableStore::open_journal_at(u64 bytes) {
+  const std::string path = journal_path();
+  if (journal_ != nullptr) {
+    std::fclose(journal_);
+    journal_ = nullptr;
+  }
   std::error_code ec;
-  if (!std::filesystem::exists(path, ec) || ec) {
-    report_.snapshot_present = false;
-    return Status::success();
+  if (bytes >= kJournalHeaderBytes) {
+    if (std::filesystem::file_size(path, ec) != bytes && !ec) std::filesystem::resize_file(path, bytes, ec);
+    if (ec) return Status::of(ErrorCode::IoFailure, "cannot shorten the journal to its valid records");
+  } else {
+    std::FILE* created = std::fopen(path.c_str(), "wb");
+    if (created == nullptr) return Status::of(ErrorCode::IoFailure, "cannot create journal");
+    const std::vector<u8> header = journal_header();
+    const bool wrote = std::fwrite(header.data(), 1, header.size(), created) == header.size();
+    const bool flushed = wrote && flush_to_stable(created);
+    if (std::fclose(created) != 0 || !flushed || !flush_directory(directory_)) {
+      return Status::of(ErrorCode::IoFailure, "journal header was not made durable");
+    }
+    bytes = kJournalHeaderBytes;
+  }
+  std::FILE* f = std::fopen(path.c_str(), "ab");
+  if (f == nullptr) return Status::of(ErrorCode::IoFailure, "cannot open journal for append");
+  if (!flush_to_stable(f)) {
+    std::fclose(f);
+    return Status::of(ErrorCode::IoFailure, "the shortened journal was not made durable");
+  }
+  journal_ = f;
+  journal_bytes_ = bytes;
+  return Status::success();
+}
+
+Status DurableStore::load_snapshot() {
+  std::vector<u8> bytes;
+  switch (read_whole_file(snapshot_path(), snapshot_bound(limits_), bytes)) {
+    case ReadOutcome::Missing:
+      report_.snapshot_present = false;
+      return Status::success();
+    case ReadOutcome::Oversized:
+      return Status::of(ErrorCode::Oversized, "snapshot exceeds configured bound");
+    case ReadOutcome::Failed:
+      return Status::of(ErrorCode::IoFailure, "cannot read snapshot");
+    case ReadOutcome::Read:
+      break;
   }
   report_.snapshot_present = true;
-
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) return Status::of(ErrorCode::IoFailure, "cannot open snapshot");
-
-  std::vector<u8> bytes;
-  u8 chunk[8192];
-  std::size_t got = 0;
-  while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
-    if (bytes.size() + got > limits_.max_journal_bytes * 4) {
-      std::fclose(f);
-      return Status::of(ErrorCode::Oversized, "snapshot exceeds configured bound");
-    }
-    bytes.insert(bytes.end(), chunk, chunk + got);
-  }
-  std::fclose(f);
 
   if (bytes.size() < kSnapshotHeaderBytes) {
     return Status::of(ErrorCode::IntegrityFailure, "snapshot header is truncated");
@@ -265,6 +332,7 @@ Status DurableStore::load_snapshot() {
   }
 
   std::size_t offset = 0;
+  u64 highest_sequence = 0;
   for (u64 i = 0; i < record_count; ++i) {
     if (body.size() - offset < kRecordHeaderBytes) {
       return Status::of(ErrorCode::IntegrityFailure, "snapshot record header is truncated");
@@ -289,41 +357,46 @@ Status DurableStore::load_snapshot() {
     }
     rec.payload.assign(payload.begin(), payload.end());
     offset += payload_len;
+    if (rec.sequence > highest_sequence) highest_sequence = rec.sequence;
     report_.snapshot_records += 1;
     recovered_.push_back(std::move(rec));
+  }
+  // The body checksum does not cover the header: a smaller count would drop
+  // records, and a higher barrier would drop everything in the journal.
+  if (offset != body.size() || barrier != highest_sequence) {
+    recovered_.clear();
+    return Status::of(ErrorCode::IntegrityFailure, "snapshot header does not match its records");
   }
   sequence_barrier_ = barrier;
   return Status::success();
 }
 
 Status DurableStore::load_journal() {
-  const std::string path = journal_path();
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec) || ec) {
-    report_.journal_present = false;
-    return Status::success();
-  }
-  report_.journal_present = true;
-
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) return Status::of(ErrorCode::IoFailure, "cannot open journal");
+  journal_bytes_ = 0;
+  journal_records_ = 0;
   std::vector<u8> bytes;
-  u8 chunk[8192];
-  std::size_t got = 0;
-  while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
-    if (bytes.size() + got > limits_.max_journal_bytes) {
-      std::fclose(f);
+  switch (read_whole_file(journal_path(), limits_.max_journal_bytes, bytes)) {
+    case ReadOutcome::Missing:
+      report_.journal_present = false;
+      return Status::success();
+    case ReadOutcome::Oversized:
       // A journal beyond its configured bound is not silently truncated: the
       // operator must intervene, because dropping records would lose authority
       // lineage that recovery depends on.
       return Status::of(ErrorCode::Oversized, "journal exceeds configured bound");
-    }
-    bytes.insert(bytes.end(), chunk, chunk + got);
+    case ReadOutcome::Failed:
+      return Status::of(ErrorCode::IoFailure, "cannot read journal");
+    case ReadOutcome::Read:
+      break;
   }
-  std::fclose(f);
+  report_.journal_present = true;
 
   if (bytes.empty()) return Status::success();
   if (bytes.size() < kJournalHeaderBytes) {
+    const std::vector<u8> header = journal_header();
+    if (!std::equal(bytes.begin(), bytes.end(), header.begin())) {
+      return Status::of(ErrorCode::IntegrityFailure, "journal magic mismatch");
+    }
     report_.torn_tail_bytes = bytes.size();
     report_.detail = "journal header incomplete; treated as empty journal";
     return Status::success();
@@ -338,6 +411,7 @@ Status DurableStore::load_journal() {
   report_.format_version = version;
 
   std::size_t offset = kJournalHeaderBytes;
+  u64 previous_sequence = 0;
   while (offset < bytes.size()) {
     const std::size_t remaining = bytes.size() - offset;
     if (remaining < kRecordHeaderBytes) {
@@ -345,12 +419,20 @@ Status DurableStore::load_journal() {
       break;
     }
     const u8* hdr = bytes.data() + offset;
-    const u16 raw_type = static_cast<u16>(hdr[0]) | (static_cast<u16>(hdr[1]) << 8);
+    const u16 raw_type = static_cast<u16>(hdr[0] | (hdr[1] << 8));
     const u32 payload_len = get_u32(hdr + 4);
     const u64 sequence = get_u64(hdr + 8);
     const u64 timestamp = get_u64(hdr + 16);
     const u32 payload_crc = get_u32(hdr + 24);
 
+    // Sequences only ever grow, also in journals whose records have no header
+    // checksum yet.
+    if (!record_header_is_intact(hdr) || sequence <= previous_sequence) {
+      report_.corrupt_records += 1;
+      report_.torn_tail_bytes += remaining;
+      report_.detail = "journal record header is damaged; replay stopped";
+      break;
+    }
     if (payload_len > limits_.max_durable_record_bytes) {
       report_.corrupt_records += 1;
       report_.torn_tail_bytes += remaining;
@@ -369,6 +451,8 @@ Status DurableStore::load_journal() {
       break;
     }
     offset += kRecordHeaderBytes + payload_len;
+    previous_sequence = sequence;
+    journal_records_ += 1;
     if (sequence <= sequence_barrier_) {
       report_.ignored_records += 1;
       continue;
@@ -381,12 +465,13 @@ Status DurableStore::load_journal() {
     report_.journal_records += 1;
     recovered_.push_back(std::move(rec));
   }
+  journal_bytes_ = offset;
   return Status::success();
 }
 
 Status DurableStore::append(DurableRecord record) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (!open_ || journal_ == nullptr) return Status::of(ErrorCode::InvalidState, "durable store is not open");
+  if (!open_) return Status::of(ErrorCode::InvalidState, "durable store is not open");
   if (record.payload.size() > limits_.max_durable_record_bytes) {
     return Status::of(ErrorCode::Oversized, "durable record above configured bound");
   }
@@ -399,19 +484,24 @@ Status DurableStore::append(DurableRecord record) {
     return Status::of(ErrorCode::ResourceExhausted, "journal is at its configured bound; checkpoint required");
   }
 
+  if (journal_ == nullptr) {
+    Status ready = open_journal_at(journal_bytes_);
+    if (!ready) return ready;
+  }
+
   u8 header[kRecordHeaderBytes];
   const u32 payload_crc = crc32c(record.payload);
   encode_record_header(header, record.type, payload_len, record.sequence, record.timestamp_ns, payload_crc);
 
-  if (std::fwrite(header, 1, kRecordHeaderBytes, journal_) != kRecordHeaderBytes) {
-    return Status::of(ErrorCode::IoFailure, "journal header write failed");
-  }
-  if (payload_len > 0 && std::fwrite(record.payload.data(), 1, payload_len, journal_) != payload_len) {
-    return Status::of(ErrorCode::IoFailure, "journal payload write failed");
-  }
-  // The append is not acknowledged until the bytes are on stable storage.
-  if (!flush_to_stable(journal_)) {
-    return Status::of(ErrorCode::IoFailure, "journal flush failed");
+  const bool wrote = std::fwrite(header, 1, kRecordHeaderBytes, journal_) == kRecordHeaderBytes &&
+                     (payload_len == 0 ||
+                      std::fwrite(record.payload.data(), 1, payload_len, journal_) == payload_len);
+  // The append is not acknowledged until the bytes are on stable storage. What a
+  // refused append left behind is cut off again: replay could not pass a half
+  // record, and a whole one would reappear although it was refused.
+  if (!wrote || !flush_to_stable(journal_)) {
+    (void)open_journal_at(journal_bytes_);
+    return Status::of(ErrorCode::IoFailure, "journal record was not made durable");
   }
   journal_bytes_ += total;
   journal_records_ += 1;
@@ -454,6 +544,9 @@ Status DurableStore::checkpoint(const std::vector<DurableRecord>& compacted) {
   put_u32(file, 32, crc32c(body));
   put_u32(file, 36, 0);
   file.insert(file.end(), body.begin(), body.end());
+  if (file.size() > snapshot_bound(limits_)) {
+    return Status::of(ErrorCode::ResourceExhausted, "snapshot above the bound it could be loaded with");
+  }
 
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -478,29 +571,21 @@ Status DurableStore::checkpoint(const std::vector<DurableRecord>& compacted) {
       return Status::of(ErrorCode::IoFailure, replace_error);
     }
 
-    // Truncate the journal only after the new snapshot is durably in place.
-    if (journal_ != nullptr) {
-      std::fclose(journal_);
-      journal_ = nullptr;
+    if (!flush_directory(directory_)) {
+      return Status::of(ErrorCode::IoFailure, "snapshot rename was not made durable");
     }
-    std::FILE* j = std::fopen(journal_path().c_str(), "wb");
-    if (j == nullptr) return Status::of(ErrorCode::IoFailure, "cannot truncate journal");
-    u8 jh[kJournalHeaderBytes] = {0};
-    std::memcpy(jh, kJournalMagic, 4);
-    for (int i = 0; i < 4; ++i) {
-      jh[4 + static_cast<std::size_t>(i)] = static_cast<u8>((kStateFormatVersion >> (8 * i)) & 0xFF);
-    }
-    const bool ok = std::fwrite(jh, 1, kJournalHeaderBytes, j) == kJournalHeaderBytes && flush_to_stable(j);
-    if (std::fclose(j) != 0 || !ok) {
-      return Status::of(ErrorCode::IoFailure, "journal truncation was not made durable");
-    }
-    std::FILE* reopened = std::fopen(journal_path().c_str(), "ab");
-    if (reopened == nullptr) return Status::of(ErrorCode::IoFailure, "cannot reopen journal");
-    journal_ = reopened;
-    journal_bytes_ = kJournalHeaderBytes;
-    journal_records_ = 0;
+
+    // Truncate the journal only after the new snapshot is durably in place. A
+    // journal that cannot be shortened now keeps its old records, all of them
+    // below the barrier, and still counts as full, so the next append asks for
+    // another checkpoint.
     sequence_barrier_ = barrier;
     report_.snapshot_records = count;
+    if (!open_journal_at(kJournalHeaderBytes)) {
+      (void)open_journal_at(journal_bytes_);
+      return Status::success();
+    }
+    journal_records_ = 0;
   }
   return Status::success();
 }

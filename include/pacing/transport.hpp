@@ -114,6 +114,10 @@ class FramedConnection {
 
   void set_nodelay(bool enabled);
 
+  // Ends the outgoing half of the stream. The peer still receives everything
+  // that was sent before, followed by the end of the stream.
+  void finish_sending();
+
   // Adopts an accepted socket handle. Only the listener may do this, so a
   // connection handle can never be forged from arbitrary integers.
   [[nodiscard]] static FramedConnection adopt(std::int64_t handle);
@@ -137,6 +141,8 @@ class FrameListener {
   // Binds a loopback listener. With port == 0 the kernel assigns a port, which
   // is reported back through bound_port.
   [[nodiscard]] Status listen_loopback(u16 port, u16& bound_port);
+  // InvalidState means that the listener itself is closed or unusable. Any other
+  // failure concerns one connection only, and the next accept() may succeed.
   [[nodiscard]] Status accept(FramedConnection& connection);
   // Closing the listener from another thread unblocks a concurrent accept().
   void close();

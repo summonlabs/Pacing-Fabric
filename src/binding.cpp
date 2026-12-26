@@ -3,6 +3,8 @@
 
 #include "pacing/binding.hpp"
 
+#include <algorithm>
+
 #include "pacing/checked.hpp"
 
 namespace pacing {
@@ -24,6 +26,20 @@ u64 FlowBinding::digest() const noexcept {
   return d.value();
 }
 
+BindingRegistry::Entry* BindingRegistry::free_slot() {
+  if (bindings_.size() < limits_.max_flows) {
+    bindings_.push_back(Entry{FlowBinding{}, false});
+    return &bindings_.back();
+  }
+  Entry* unbound = nullptr;
+  for (auto& entry : bindings_) {
+    if (entry.live) continue;
+    if (unbound == nullptr || entry.binding.generation < unbound->binding.generation) unbound = &entry;
+  }
+  if (unbound != nullptr) retired_ = std::max(retired_, unbound->binding.generation);
+  return unbound;
+}
+
 Status BindingRegistry::bind(FlowBinding binding) {
   if (!binding.flow.valid()) return Status::of(ErrorCode::InvalidArgument, "binding flow id is zero");
   if (!binding.resource.known()) {
@@ -41,22 +57,28 @@ Status BindingRegistry::bind(FlowBinding binding) {
   if (!binding.generation.known()) binding.generation = Generation::first();
 
   for (auto& entry : bindings_) {
-    if (entry.live && entry.binding.flow == binding.flow) {
-      // Rebinding always advances the binding generation, which structurally
-      // invalidates every envelope derived from the previous binding.
+    if (entry.binding.flow == binding.flow) {
+      // Rebinding always advances the binding generation, also after an unbind,
+      // which structurally invalidates every envelope derived from the previous
+      // binding.
       if (binding.generation <= entry.binding.generation) {
         bool exhausted = false;
         binding.generation = entry.binding.generation.next(exhausted);
         if (exhausted) return Status::of(ErrorCode::ResourceExhausted, "binding generation exhausted");
       }
       entry.binding = binding;
+      entry.live = true;
       return Status::success();
     }
   }
-  if (bindings_.size() >= limits_.max_flows) {
-    return Status::of(ErrorCode::ResourceExhausted, "binding registry is full");
+  Entry* slot = free_slot();
+  if (slot == nullptr) return Status::of(ErrorCode::ResourceExhausted, "binding registry is full");
+  if (binding.generation <= retired_) {
+    bool exhausted = false;
+    binding.generation = retired_.next(exhausted);
+    if (exhausted) return Status::of(ErrorCode::ResourceExhausted, "binding generation exhausted");
   }
-  bindings_.push_back(Entry{binding, true});
+  *slot = Entry{binding, true};
   return Status::success();
 }
 
@@ -71,10 +93,9 @@ Status BindingRegistry::restore(FlowBinding binding) {
       return Status::success();
     }
   }
-  if (bindings_.size() >= limits_.max_flows) {
-    return Status::of(ErrorCode::ResourceExhausted, "binding registry is full");
-  }
-  bindings_.push_back(Entry{binding, true});
+  Entry* slot = free_slot();
+  if (slot == nullptr) return Status::of(ErrorCode::ResourceExhausted, "binding registry is full");
+  *slot = Entry{binding, true};
   return Status::success();
 }
 
@@ -98,10 +119,11 @@ Status BindingRegistry::unbind(FlowId flow) {
 Status BindingRegistry::quiesce(FlowId flow, bool quiesced) {
   for (auto& entry : bindings_) {
     if (entry.live && entry.binding.flow == flow) {
-      entry.binding.quiesced = quiesced;
       bool exhausted = false;
-      entry.binding.generation = entry.binding.generation.next(exhausted);
+      const Generation next = entry.binding.generation.next(exhausted);
       if (exhausted) return Status::of(ErrorCode::ResourceExhausted, "binding generation exhausted");
+      entry.binding.quiesced = quiesced;
+      entry.binding.generation = next;
       return Status::success();
     }
   }

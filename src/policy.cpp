@@ -50,6 +50,9 @@ Status validate_policy(const PacingPolicy& policy, const Limits& limits) noexcep
   if (policy.min_rate_bps > limits.max_rate_bps) {
     return Status::of(ErrorCode::OutOfRange, "policy floor above configured limit");
   }
+  if (policy.rate_bps != 0 && policy.min_rate_bps > policy.rate_bps) {
+    return Status::of(ErrorCode::InvalidArgument, "policy floor above its absolute request");
+  }
   if (policy.quantum_bytes == 0 || policy.quantum_bytes > limits.max_quantum_bytes) {
     return Status::of(ErrorCode::OutOfRange, "policy quantum out of range");
   }
@@ -95,11 +98,26 @@ Status validate_policy(const PacingPolicy& policy, const Limits& limits) noexcep
 }
 
 const ServiceClassException* find_exception(const PacingPolicy& policy, ServiceClassId service_class) noexcept {
+  if (!service_class.valid()) service_class = policy.default_service_class;
   if (!service_class.valid()) return nullptr;
   for (const auto& ex : policy.exceptions) {
     if (ex.service_class == service_class) return &ex;
   }
   return nullptr;
+}
+
+PolicyStore::Entry* PolicyStore::free_slot() {
+  if (policies_.size() < limits_.max_policies) {
+    policies_.push_back(Entry{PacingPolicy{}, false});
+    return &policies_.back();
+  }
+  Entry* removed = nullptr;
+  for (auto& entry : policies_) {
+    if (entry.live) continue;
+    if (removed == nullptr || entry.policy.ref.generation < removed->policy.ref.generation) removed = &entry;
+  }
+  if (removed != nullptr) retired_ = std::max(retired_, removed->policy.ref.generation);
+  return removed;
 }
 
 StatusOr<PolicyRef> PolicyStore::publish(PacingPolicy policy) {
@@ -112,9 +130,6 @@ StatusOr<PolicyRef> PolicyStore::publish(PacingPolicy policy) {
 
   for (auto& entry : policies_) {
     if (entry.policy.ref.id == policy.ref.id) {
-      if (!entry.live && policies_.size() >= limits_.max_policies) {
-        return Status::of(ErrorCode::ResourceExhausted, "policy store is full");
-      }
       // Republishing advances the generation; envelopes derived under the
       // previous generation become stale by construction.
       if (policy.ref.generation <= entry.policy.ref.generation) {
@@ -128,17 +143,25 @@ StatusOr<PolicyRef> PolicyStore::publish(PacingPolicy policy) {
     }
   }
 
-  if (policies_.size() >= limits_.max_policies) {
-    return Status::of(ErrorCode::ResourceExhausted, "policy store is full");
+  Entry* slot = free_slot();
+  if (slot == nullptr) return Status::of(ErrorCode::ResourceExhausted, "policy store is full");
+  if (policy.ref.generation <= retired_) {
+    bool exhausted = false;
+    policy.ref.generation = retired_.next(exhausted);
+    if (exhausted) return Status::of(ErrorCode::ResourceExhausted, "policy generation exhausted");
   }
   PolicyRef ref = policy.ref;
-  policies_.push_back(Entry{std::move(policy), true});
+  *slot = Entry{std::move(policy), true};
   return ref;
 }
 
 Status PolicyStore::restore(PacingPolicy policy) {
+  // A policy recorded before its floor was compared with its request still loads.
+  const u64 recorded_rate_bps = policy.rate_bps;
+  if (policy.rate_bps != 0) policy.rate_bps = std::max(policy.rate_bps, policy.min_rate_bps);
   Status valid = validate_policy(policy, limits_);
   if (!valid) return valid;
+  policy.rate_bps = recorded_rate_bps;
   for (auto& entry : policies_) {
     if (entry.policy.ref.id == policy.ref.id) {
       entry.policy = std::move(policy);
@@ -146,10 +169,9 @@ Status PolicyStore::restore(PacingPolicy policy) {
       return Status::success();
     }
   }
-  if (policies_.size() >= limits_.max_policies) {
-    return Status::of(ErrorCode::ResourceExhausted, "policy store is full");
-  }
-  policies_.push_back(Entry{std::move(policy), true});
+  Entry* slot = free_slot();
+  if (slot == nullptr) return Status::of(ErrorCode::ResourceExhausted, "policy store is full");
+  *slot = Entry{std::move(policy), true};
   return Status::success();
 }
 
@@ -169,20 +191,28 @@ StatusOr<PacingPolicy> PolicyStore::get(PolicyId id) const {
   return Status::of(ErrorCode::NotFound, "policy not found");
 }
 
+namespace {
+
+// A flow-layer policy always wins over a resource-layer policy. Within one layer
+// the highest generation is authoritative. Policies with different ids can have
+// the same generation: then the lower id wins, so that the answer never depends
+// on the order in which the store happens to hold them.
+bool takes_precedence(const PacingPolicy& candidate, const PacingPolicy& other) noexcept {
+  if (candidate.layer != other.layer) return candidate.layer == PacingLayer::Flow;
+  if (candidate.ref.generation != other.ref.generation) {
+    return candidate.ref.generation > other.ref.generation;
+  }
+  return candidate.ref.id.value() < other.ref.id.value();
+}
+
+}  // namespace
+
 StatusOr<PacingPolicy> PolicyStore::resolve(FlowId flow, ResourceId resource) const {
   const PacingPolicy* best = nullptr;
   for (const auto& entry : policies_) {
     if (!entry.live) continue;
     if (!entry.policy.applies_to(flow, resource)) continue;
-    if (entry.policy.layer == PacingLayer::Flow) {
-      // A flow-layer policy always wins over a resource-layer policy.
-      return entry.policy;
-    }
-    // Among resource policies for the same resource, the highest generation
-    // is authoritative; equal generations cannot occur.
-    if (best == nullptr || entry.policy.ref.generation > best->ref.generation) {
-      best = &entry.policy;
-    }
+    if (best == nullptr || takes_precedence(entry.policy, *best)) best = &entry.policy;
   }
   if (best != nullptr) return *best;
   return Status::of(ErrorCode::NotFound, "no policy governs this flow/resource binding");

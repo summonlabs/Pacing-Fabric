@@ -4,6 +4,9 @@
 //   snapshot.pfs : "PFSN" + version + record count + sequence barrier + body CRC-32C
 //   journal.pfj  : "PFJ1" + version, followed by self-describing records
 //
+// A record whose first flag is set carries a CRC-32C of its own header in the
+// last header word. Records of earlier builds have neither and stay readable.
+//
 // A record is never acknowledged before it is on stable storage. Recovery
 // replays a valid prefix and reports a torn tail explicitly; it never invents
 // state for bytes it could not validate.
@@ -109,6 +112,10 @@ class DurableStore {
  private:
   [[nodiscard]] Status load_snapshot();
   [[nodiscard]] Status load_journal();
+  // Shortens the journal to its first `bytes` bytes, all of them valid, and
+  // opens it for append. On failure the journal is closed and the next append
+  // tries again: nothing may be written behind bytes that replay cannot pass.
+  [[nodiscard]] Status open_journal_at(u64 bytes);
 
   std::string directory_;
   Limits limits_;

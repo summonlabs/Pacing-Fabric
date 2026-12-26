@@ -44,13 +44,20 @@ struct Explanation {
 
   u64 burst_budget_bytes{0};
   u64 burst_budget_packets{0};
+  // Label of the authority that supplied the grant. An envelope carries its own
+  // label; without one the grant counts as synthetic until it is stated here
+  // that it came from a real arbiter.
+  bool upstream_synthetic{true};
 
   [[nodiscard]] std::string to_text(std::size_t max_bytes) const;
+  // Always one JSON object. Members that do not fit are left out, and the object
+  // then ends with "truncated":true.
   [[nodiscard]] std::string to_json(std::size_t max_bytes) const;
 };
 
 // Truncates a rendered explanation at max_bytes, appending an explicit marker
-// so a truncated explanation is never mistaken for a complete one.
+// so a truncated explanation is never mistaken for a complete one. A bound that
+// has no room for the marker yields only the beginning of the marker.
 std::string bound_explanation(std::string text, std::size_t max_bytes);
 
 }  // namespace pacing

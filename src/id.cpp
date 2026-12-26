@@ -23,7 +23,7 @@ std::string_view to_string(AuthorityDrift drift) noexcept {
 }
 
 AuthorityDrift compare_authority(const AuthorityVector& held, const AuthorityVector& current) noexcept {
-  if (!held.complete()) return AuthorityDrift::Incomplete;
+  if (!held.complete() || !current.complete()) return AuthorityDrift::Incomplete;
   if (held.flow != current.flow) return AuthorityDrift::Flow;
   if (held.resource != current.resource) return AuthorityDrift::Resource;
   if (held.policy != current.policy) return AuthorityDrift::Policy;

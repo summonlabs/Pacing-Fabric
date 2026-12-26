@@ -18,8 +18,10 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
+#include <process.h>
 #else
 #include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #include "framework.hpp"
@@ -32,6 +34,15 @@ namespace {
 
 std::string daemon_path() { return tf::option("daemon"); }
 std::string agent_path() { return tf::option("agent"); }
+
+// Keeps the directories of two runs apart, so that no run reads the port file of another.
+std::string process_tag() {
+#if defined(_WIN32)
+  return std::to_string(_getpid());
+#else
+  return std::to_string(getpid());
+#endif
+}
 
 struct DaemonOptions {
   std::string durable_directory{};
@@ -47,7 +58,8 @@ class Daemon {
   bool start(const DaemonOptions& options) {
     static std::atomic<unsigned> sequence{0};
     directory_ = (std::filesystem::temp_directory_path() /
-                  ("pacing_fabric_multiproc_" + std::to_string(sequence.fetch_add(1))))
+                  ("pacing_fabric_multiproc_" + process_tag() + "_" +
+                   std::to_string(sequence.fetch_add(1))))
                      .string();
     std::error_code ec;
     std::filesystem::create_directories(directory_, ec);

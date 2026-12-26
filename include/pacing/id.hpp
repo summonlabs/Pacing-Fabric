@@ -268,15 +268,15 @@ namespace std {
 template <typename Tag>
 struct hash<pacing::Id<Tag>> {
   size_t operator()(const pacing::Id<Tag>& id) const noexcept {
-    return std::hash<pacing::Id<Tag>::rep>{}(id.value());
+    return std::hash<typename pacing::Id<Tag>::rep>{}(id.value());
   }
 };
 
 template <typename Tag>
 struct hash<pacing::GenRef<Tag>> {
   size_t operator()(const pacing::GenRef<Tag>& ref) const noexcept {
-    size_t h = std::hash<pacing::Id<Tag>::rep>{}(ref.id.value());
-    h ^= std::hash<pacing::Id<Tag>::rep>{}(ref.generation.value()) + 0x9E3779B97F4A7C15ull + (h << 6) +
+    size_t h = std::hash<typename pacing::Id<Tag>::rep>{}(ref.id.value());
+    h ^= std::hash<typename pacing::Id<Tag>::rep>{}(ref.generation.value()) + 0x9E3779B97F4A7C15ull + (h << 6) +
          (h >> 2);
     return h;
   }

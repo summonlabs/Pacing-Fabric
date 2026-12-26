@@ -8,7 +8,6 @@
 namespace pacing {
 namespace {
 
-constexpr u64 kBitsPerByte = 8;
 
 }  // namespace
 
@@ -180,18 +179,16 @@ StatusOr<DerivationOutcome> derive_cadence(const DerivationInput& input, const L
   }
 
   // --- 5. burst allowance -------------------------------------------------
-  u64 burst_bytes = input.burst_bytes;
-  u64 burst_packets = input.burst_packets;
-  if (input.flow_max_burst_bytes != 0 &&
-      (burst_bytes == 0 || input.flow_max_burst_bytes < burst_bytes)) {
+  // A zero allowance means one quantum in flight. It is resolved before the flow
+  // bounds apply, so that a bound can tighten the allowance and never replace it.
+  u64 burst_bytes = input.burst_bytes != 0 ? input.burst_bytes : input.quantum_bytes;
+  u64 burst_packets = input.burst_packets != 0 ? input.burst_packets : 1;
+  if (input.flow_max_burst_bytes != 0 && input.flow_max_burst_bytes < burst_bytes) {
     burst_bytes = input.flow_max_burst_bytes;
   }
-  if (input.flow_max_burst_packets != 0 &&
-      (burst_packets == 0 || input.flow_max_burst_packets < burst_packets)) {
+  if (input.flow_max_burst_packets != 0 && input.flow_max_burst_packets < burst_packets) {
     burst_packets = input.flow_max_burst_packets;
   }
-  if (burst_bytes == 0) burst_bytes = input.quantum_bytes;
-  if (burst_packets == 0) burst_packets = 1;
   if (burst_bytes < input.quantum_bytes) {
     return Status::of(ErrorCode::InvalidArgument, "burst allowance is smaller than one quantum");
   }

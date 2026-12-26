@@ -73,9 +73,10 @@ struct PacingPolicy {
 // exception table, and a floor above the absolute request.
 [[nodiscard]] Status validate_policy(const PacingPolicy& policy, const Limits& limits) noexcept;
 
-// Selects the exception matching a service class, if one exists. Returns
-// nullptr when the class is not covered, which means "no refinement" and never
-// "no limit".
+// Selects the exception matching a service class, if one exists. A flow that
+// states no class belongs to the default class of the policy. Returns nullptr
+// when the class is not covered, which means "no refinement" and never "no
+// limit".
 [[nodiscard]] const ServiceClassException* find_exception(const PacingPolicy& policy,
                                                           ServiceClassId service_class) noexcept;
 
@@ -113,8 +114,15 @@ class PolicyStore {
     bool live{true};
   };
 
+  // Slot for a policy id the store does not hold, or nullptr when it is full of
+  // live policies.
+  Entry* free_slot();
+
   const Limits& limits_;
   std::vector<Entry> policies_{};
+  // Highest generation of the removed policies whose slot was used again. New
+  // policies start above it, so an old reference never becomes current.
+  Generation retired_{};
 };
 
 }  // namespace pacing

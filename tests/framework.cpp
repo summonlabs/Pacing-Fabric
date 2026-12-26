@@ -36,10 +36,13 @@ std::string option(const std::string& key, const std::string& fallback) {
 int run_all(const char* filter) {
   int failures = 0;
   int executed = 0;
+  // --case <suite.name> selects exactly one case.
+  const std::string single = option("case");
   std::vector<std::string> failed_names;
   for (const TestCase& test : registry()) {
     std::string full = std::string(test.suite) + "." + test.name;
     if (filter != nullptr && filter[0] != '\0' && full.find(filter) == std::string::npos) continue;
+    if (!single.empty() && full != single) continue;
     ++executed;
     try {
       test.fn();
@@ -64,7 +67,8 @@ int run_all(const char* filter) {
   std::cout << "\n" << (executed - failures) << "/" << executed << " test cases passed\n";
   for (const auto& name : failed_names) std::cout << "  failed: " << name << "\n";
   std::cout << std::flush;
-  return failures == 0 ? 0 : 1;
+  // A selection that matches nothing has proven nothing.
+  return failures == 0 && executed != 0 ? 0 : 1;
 }
 
 }  // namespace tf

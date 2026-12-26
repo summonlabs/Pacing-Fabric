@@ -7,11 +7,13 @@
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -40,28 +42,46 @@ struct Options {
 void usage() {
   std::fprintf(stderr,
                "usage: pacing-agent --port N [--flow N] [--resource N] [--backend N]\n"
-               "                    [--iterations N] [--pause-ms N] [--configure] [--verbose]\n");
+               "                    [--iterations N] [--pause-ms N] [--configure] [--verbose]\n"
+               "                    [--path N] [--policy N] [--quantum N] [--window-ns N]\n"
+               "                    [--rate-bps N] [--ready-file PATH]\n");
 }
 
+// Digits only, the whole text, and nothing that does not fit: a sign, a blank
+// or a value above the type is refused instead of becoming another number.
 bool parse_u64(const char* text, pacing::u64& out) {
-  if (text == nullptr || *text == '\0') return false;
-  char* end = nullptr;
-  const unsigned long long value = std::strtoull(text, &end, 10);
-  if (end == nullptr || *end != '\0') return false;
-  out = static_cast<pacing::u64>(value);
+  if (text == nullptr) return false;
+  const char* const end = text + std::strlen(text);
+  pacing::u64 value = 0;
+  const auto parsed = std::from_chars(text, end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+  out = value;
   return true;
 }
 
+// Above this a pause no longer fits the clock and would end at once.
+constexpr pacing::u64 kMaxPauseMs = 1'000'000'000'000ull;
+
+// Output that could not be written was not reported.
+int finish(const char* program, int code) {
+  if (std::fflush(stdout) == 0 && std::ferror(stdout) == 0) return code;
+  std::fprintf(stderr, "%s: cannot write the output\n", program);
+  return code == 0 ? 8 : code;
+}
+
 bool parse_options(int argc, char** argv, Options& options) {
+  std::vector<std::string> seen;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
+    if (std::find(seen.begin(), seen.end(), arg) != seen.end()) return false;
+    seen.push_back(arg);
     const char* next = (i + 1 < argc) ? argv[i + 1] : nullptr;
     if (arg == "--configure") {
       options.configure = true;
     } else if (arg == "--verbose") {
       options.verbose = true;
     } else if (arg == "--ready-file") {
-      if (next == nullptr) return false;
+      if (next == nullptr || *next == '\0' || std::strncmp(next, "--", 2) == 0) return false;
       options.ready_file = next;
       ++i;
     } else if (arg == "--port" || arg == "--flow" || arg == "--resource" || arg == "--path" ||
@@ -81,7 +101,10 @@ bool parse_options(int argc, char** argv, Options& options) {
       else if (arg == "--window-ns") options.window_ns = value;
       else if (arg == "--rate-bps") options.rate_bps = value;
       else if (arg == "--iterations") options.iterations = value;
-      else options.pause_ms = value;
+      else {
+        if (value > kMaxPauseMs) return false;
+        options.pause_ms = value;
+      }
       ++i;
     } else {
       return false;
@@ -125,8 +148,11 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "pacing-agent: cannot write ready file\n");
       return 4;
     }
-    std::fprintf(marker, "ready\n");
-    std::fclose(marker);
+    const bool written = std::fprintf(marker, "ready\n") > 0;
+    if (std::fclose(marker) != 0 || !written) {
+      std::fprintf(stderr, "pacing-agent: cannot write ready file\n");
+      return 4;
+    }
   }
 
   if (options.configure) {
@@ -161,8 +187,10 @@ int main(int argc, char** argv) {
   }
 
   const pacing::Limits limits{};
+  pacing::u64 refused = 0;
   for (pacing::u64 iteration = 0; iteration < options.iterations; ++iteration) {
     const pacing::ControlResponse derived = client.derive_envelope(pacing::FlowId::from(options.flow));
+    pacing::ErrorCode outcome = derived.code;
     if (derived.code != pacing::ErrorCode::Ok) {
       std::printf("iteration %llu derive refused: %s: %s\n",
                   static_cast<unsigned long long>(iteration),
@@ -183,13 +211,28 @@ int main(int argc, char** argv) {
         pacing::ByteReader attempt_reader(
             std::span<const pacing::u8>(applied.payload.data(), applied.payload.size()));
         attempt_value = attempt_reader.u64v();
+        if (!attempt_reader.ok() || attempt_value == 0) {
+          std::fprintf(stderr, "pacing-agent: malformed attempt reply\n");
+          return 5;
+        }
       }
+      outcome = applied.code;
       std::printf("iteration %llu envelope=%llu attempt=%llu apply=%s\n",
                   static_cast<unsigned long long>(iteration),
                   static_cast<unsigned long long>(envelope.ref.id.value()),
                   static_cast<unsigned long long>(attempt_value),
                   std::string(pacing::to_string(applied.code)).c_str());
       std::fflush(stdout);
+    }
+    if (outcome != pacing::ErrorCode::Ok) ++refused;
+    // A lost connection never answers again and a superseded stamp never becomes
+    // current again: every further request would only be refused as well.
+    const bool fenced = outcome == pacing::ErrorCode::StaleEpoch || outcome == pacing::ErrorCode::StaleBoot;
+    if (fenced || !client.connected()) {
+      std::fprintf(stderr, "pacing-agent: %s\n",
+                   fenced ? "fenced: the coordinator has a newer epoch or boot"
+                          : "the connection to the coordinator was lost");
+      return 6;
     }
     if (options.pause_ms != 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(options.pause_ms));
@@ -198,5 +241,11 @@ int main(int argc, char** argv) {
 
   client.close();
   pacing::transport_global_shutdown();
-  return 0;
+  if (refused != 0) {
+    std::fprintf(stderr, "pacing-agent: %llu of %llu iterations were refused\n",
+                 static_cast<unsigned long long>(refused),
+                 static_cast<unsigned long long>(options.iterations));
+    return finish("pacing-agent", 7);
+  }
+  return finish("pacing-agent", 0);
 }

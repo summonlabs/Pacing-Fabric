@@ -8,11 +8,15 @@
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -28,13 +32,55 @@ struct Options {
   bool quiet{false};
 };
 
+// Digits only, the whole text, and nothing that does not fit: a sign, a blank
+// or a value above the type is refused instead of becoming another number.
 bool parse_u64(const char* text, pacing::u64& out) {
-  if (text == nullptr || *text == '\0') return false;
-  char* end = nullptr;
-  const unsigned long long value = std::strtoull(text, &end, 10);
-  if (end == nullptr || *end != '\0') return false;
-  out = static_cast<pacing::u64>(value);
+  if (text == nullptr) return false;
+  const char* const end = text + std::strlen(text);
+  pacing::u64 value = 0;
+  const auto parsed = std::from_chars(text, end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+  out = value;
   return true;
+}
+
+// A durable store of this run alone. Two runs at the same time must not share
+// one, and a directory that already exists belongs to somebody else.
+class Workspace {
+ public:
+  Workspace() = default;
+  ~Workspace() {
+    std::error_code ec;
+    if (!path_.empty()) std::filesystem::remove_all(path_, ec);
+  }
+  Workspace(const Workspace&) = delete;
+  Workspace& operator=(const Workspace&) = delete;
+
+  bool create() {
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+    if (ec) return false;
+    for (unsigned number = 0; number < 100'000; ++number) {
+      const std::filesystem::path candidate = base / ("pacing_fabric_bench_" + std::to_string(number));
+      if (std::filesystem::create_directory(candidate, ec)) {
+        path_ = candidate.string();
+        return true;
+      }
+      std::error_code ignored;
+      if (ec && !std::filesystem::exists(candidate, ignored)) return false;
+    }
+    return false;
+  }
+
+  [[nodiscard]] const std::string& path() const noexcept { return path_; }
+
+ private:
+  std::string path_{};
+};
+
+int usage() {
+  std::fprintf(stderr, "usage: bench_pacing [--flows N] [--iterations N] [--threads N] [--durable]\n");
+  return 2;
 }
 
 struct Totals {
@@ -49,35 +95,41 @@ struct Totals {
 
 int main(int argc, char** argv) {
   Options options{};
+  std::vector<std::string> seen;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     const char* next = (i + 1 < argc) ? argv[i + 1] : nullptr;
+    if (std::find(seen.begin(), seen.end(), arg) != seen.end()) return usage();
+    seen.push_back(arg);
     if (arg == "--flows") {
-      if (!parse_u64(next, options.flows)) return 2;
+      if (!parse_u64(next, options.flows)) return usage();
       ++i;
     } else if (arg == "--iterations") {
-      if (!parse_u64(next, options.iterations)) return 2;
+      if (!parse_u64(next, options.iterations)) return usage();
       ++i;
     } else if (arg == "--threads") {
-      if (!parse_u64(next, options.threads)) return 2;
+      if (!parse_u64(next, options.threads)) return usage();
       ++i;
     } else if (arg == "--durable") {
       options.durable = true;
     } else if (arg == "--quiet") {
       options.quiet = true;
     } else {
-      std::fprintf(stderr, "usage: bench_pacing [--flows N] [--iterations N] [--threads N] [--durable]\n");
-      return 2;
+      return usage();
     }
   }
-  if (options.flows == 0 || options.iterations == 0 || options.threads == 0) return 2;
+  const pacing::Limits limits{};
+  pacing::u64 requested = 0;  // operations asked for
+  if (options.flows == 0 || options.iterations == 0 || options.threads == 0 ||
+      options.flows > limits.max_flows || options.threads > limits.max_workers ||
+      !pacing::checked::mul(options.flows, options.iterations, requested)) {
+    return usage();
+  }
 
-  const std::string workspace =
-      (std::filesystem::temp_directory_path() / "pacing_fabric_bench").string();
-  if (options.durable) {
-    std::error_code ec;
-    std::filesystem::remove_all(workspace, ec);
-    std::filesystem::create_directories(workspace, ec);
+  Workspace workspace;
+  if (options.durable && !workspace.create()) {
+    std::fprintf(stderr, "bench: cannot create a directory for the durable store\n");
+    return 3;
   }
 
   pacing::StaticRateAuthority authority;
@@ -92,7 +144,7 @@ int main(int argc, char** argv) {
   pacing::FabricConfig config{};
   config.fabric_instance = 1;
   config.enable_durability = options.durable;
-  config.durable_directory = options.durable ? workspace : std::string{};
+  config.durable_directory = workspace.path();
   // The lifetime must stay inside the configured bound; the benchmark derives
   // and applies immediately, so a short lifetime is sufficient.
   config.envelope_lifetime_ns = 4'000'000'000ull;
@@ -216,11 +268,18 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "bench: shutdown failed\n");
     return 4;
   }
-  if (total.applied == 0 || total.verified != total.applied) {
-    std::fprintf(stderr, "bench: incomplete work (applied=%llu verified=%llu)\n",
+  // A refused operation is work that was asked for and not completed.
+  if (total.verified != requested) {
+    std::fprintf(stderr, "bench: incomplete work (requested=%llu applied=%llu verified=%llu refused=%llu)\n",
+                 static_cast<unsigned long long>(requested),
                  static_cast<unsigned long long>(total.applied),
-                 static_cast<unsigned long long>(total.verified));
+                 static_cast<unsigned long long>(total.verified),
+                 static_cast<unsigned long long>(total.refused));
     return 5;
+  }
+  if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+    std::fprintf(stderr, "bench: cannot write the output\n");
+    return 6;
   }
   return 0;
 }

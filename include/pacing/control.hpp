@@ -10,6 +10,9 @@
 // Frames are carried by the framed transport (see transport.hpp). A request
 // stamped with a coordinator epoch or boot that the server no longer holds is
 // refused: it is never reinterpreted against current authority.
+//
+// A reply carries the id of its request. Id 0 is never used by a client: a
+// Fault with id 0 refuses the connection itself, before any request was read.
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -88,7 +91,8 @@ class ControlServer {
 
   // Binds the listener and reports the port actually bound.
   [[nodiscard]] Status start(u16& bound_port);
-  // Serves until stop() is requested or the listener fails. Blocks.
+  // Serves until stop() is requested or the listener fails. Blocks. A server
+  // that was not started, or was stopped before its start, is refused.
   [[nodiscard]] Status run();
   void stop();
   [[nodiscard]] u32 active_connections() const;
@@ -102,6 +106,8 @@ class ControlServer {
   };
 
   void serve(const std::shared_ptr<FramedConnection>& connection);
+  // Gives the place of a connection free again.
+  void release(const std::shared_ptr<FramedConnection>& connection);
   [[nodiscard]] Status send_response(const std::shared_ptr<FramedConnection>& connection,
                                      u64 request_id, bool fault, const ControlResponse& response);
 
